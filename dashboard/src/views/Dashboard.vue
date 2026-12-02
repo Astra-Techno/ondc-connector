@@ -184,8 +184,8 @@ onMounted(fetchStats)
             <p class="text-lg font-bold text-yellow-600">{{ formatCurrency(stats.settlement?.pending) }}</p>
           </div>
           <div>
-            <p class="text-xs text-gray-500 mb-1">Processed</p>
-            <p class="text-lg font-bold text-green-600">{{ formatCurrency(stats.settlement?.processed) }}</p>
+            <p class="text-xs text-gray-500 mb-1">Completed</p>
+            <p class="text-lg font-bold text-green-600">{{ formatCurrency(stats.settlement?.completed) }}</p>
           </div>
           <div>
             <p class="text-xs text-gray-500 mb-1">This Month</p>

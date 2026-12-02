@@ -48,18 +48,18 @@ const getStats = async (req, res) => {
     const ondc = ondcRows[0] || null;
 
     // Settlement summary
-    let settlement = { pending: 0, processed: 0, this_month: 0 };
+    let settlement = { pending: 0, completed: 0, this_month: 0 };
     try {
       const [[s]] = await pool.query(`
         SELECT
-          SUM(CASE WHEN status = 'pending'   THEN seller_payout ELSE 0 END) as pending,
-          SUM(CASE WHEN status = 'processed' THEN seller_payout ELSE 0 END) as processed,
+          SUM(CASE WHEN status = 'pending'   THEN net_amount ELSE 0 END) as pending,
+          SUM(CASE WHEN status = 'completed' THEN net_amount ELSE 0 END) as completed,
           SUM(CASE WHEN MONTH(created_at) = MONTH(NOW())
                     AND YEAR(created_at)  = YEAR(NOW())
-                    THEN seller_payout ELSE 0 END)                          as this_month
+                    THEN net_amount ELSE 0 END)                          as this_month
         FROM settlements WHERE tenant_id = ?
       `, [tenant.id]);
-      settlement = { pending: s.pending || 0, processed: s.processed || 0, this_month: s.this_month || 0 };
+      settlement = { pending: s.pending || 0, completed: s.completed || 0, this_month: s.this_month || 0 };
     } catch (e) {}
 
     // IGM summary

@@ -510,13 +510,21 @@ const sendPartialCancelOnUpdate = async (context, order, vendor, tenant, confirm
 
 // Fetch vendor row from DB by provider id
 const fetchVendorForOrder = async (tenantId, providerId) => {
-  if (!providerId) return null;
   try {
-    const [rows] = await pool.query(
-      `SELECT * FROM vendors WHERE tenant_id = ? AND (external_vendor_id = ? OR id = ?) LIMIT 1`,
-      [tenantId, String(providerId), providerId]
+    // Try matching by provider_id first (ondc_provider_id, external_vendor_id, or numeric id)
+    if (providerId) {
+      const [rows] = await pool.query(
+        `SELECT * FROM vendors WHERE tenant_id = ? AND (ondc_provider_id = ? OR external_vendor_id = ? OR id = ?) LIMIT 1`,
+        [tenantId, String(providerId), String(providerId), providerId]
+      );
+      if (rows[0]) return rows[0];
+    }
+    // Fallback: single-vendor tenant — return the first active vendor
+    const [fallback] = await pool.query(
+      `SELECT * FROM vendors WHERE tenant_id = ? AND status = 'active' LIMIT 1`,
+      [tenantId]
     );
-    return rows[0] || null;
+    return fallback[0] || null;
   } catch (_) { return null; }
 };
 
@@ -1460,6 +1468,10 @@ const handleConfirm = async (req, res) => {
           // Track current fulfillment state so handleCancel can decide ACK vs NACK
           const cacheEntry = confirmedOrderCache.get(order.id);
           if (cacheEntry) cacheEntry.currentFulfillmentState = step.fulfillmentState;
+          // Persist status to DB so settlements and dashboard reflect real lifecycle
+          const DB_STATUS_MAP = { 'Packed': 'packed', 'Order-picked-up': 'shipped', 'Out-for-delivery': 'out_for_delivery', 'Order-delivered': 'delivered' };
+          const dbStatus = DB_STATUS_MAP[step.fulfillmentState];
+          if (dbStatus) updateOrderStatus(order.id, dbStatus).catch(e => logger.warn('DB status update failed (non-blocking):', e.message));
           logger.info('Auto on_status sent', { order_id: order.id, ...step });
 
           await delay(step.delayAfter);
@@ -2493,6 +2505,7 @@ const triggerMerchantReturnUpdate = async (req, res) => {
           const deliveredPayload = buildStatusPayload(order_id, order, 'Order-delivered', 'Completed', vendor);
           await sendCallback(context.bap_uri, 'on_status', { ...context, message_id: uuidv4() }, { order: deliveredPayload }, tenant);
           if (cachedEntry) cachedEntry.currentFulfillmentState = 'Order-delivered';
+          updateOrderStatus(order_id, 'delivered').catch(e2 => logger.warn('DB status update failed:', e2.message));
           logger.info('on_status (Order-delivered) sent before Flow 4B rejection session', { order_id });
         } catch (e) {
           logger.warn('Failed to send Order-delivered before Flow 4B rejection session:', e.message);
@@ -2514,6 +2527,7 @@ const triggerMerchantReturnUpdate = async (req, res) => {
         const deliveredPayload = buildStatusPayload(order_id, order, 'Order-delivered', 'Completed', vendor);
         await sendCallback(context.bap_uri, 'on_status', { ...context, message_id: uuidv4() }, { order: deliveredPayload }, tenant);
         if (cachedEntry) cachedEntry.currentFulfillmentState = 'Order-delivered';
+        updateOrderStatus(order_id, 'delivered').catch(e2 => logger.warn('DB status update failed:', e2.message));
         logger.info('on_status (Order-delivered) sent before return sequence', { order_id });
         await new Promise(r => setTimeout(r, 2000));
       } catch (e) {

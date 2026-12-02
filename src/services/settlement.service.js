@@ -8,27 +8,31 @@ const CASHFREE_CLIENT_ID  = process.env.CASHFREE_CLIENT_ID;
 const CASHFREE_SECRET     = process.env.CASHFREE_CLIENT_SECRET;
 
 // Calculate and persist settlement for one delivered order
+// Live DB schema: id, tenant_id, vendor_id, ondc_order_id, settlement_id,
+//   amount, commission, net_amount, currency, status(enum:pending/processing/completed/failed),
+//   settlement_date, utr_number, created_at, updated_at
 const calculateSettlement = async (order) => {
-  const total          = parseFloat(order.total_amount);
+  const amount         = parseFloat(order.total_amount);
   const finderFeePct   = parseFloat(order.finder_fee_percent || 3);
-  const buyerAppFee    = parseFloat((total * finderFeePct    / 100).toFixed(2));
-  const platformFee    = parseFloat((total * PLATFORM_COMMISSION_PERCENT / 100).toFixed(2));
-  const sellerPayout   = parseFloat((total - buyerAppFee - platformFee).toFixed(2));
+  const buyerAppFee    = parseFloat((amount * finderFeePct / 100).toFixed(2));
+  const platformFee    = parseFloat((amount * PLATFORM_COMMISSION_PERCENT / 100).toFixed(2));
+  const commission     = parseFloat((buyerAppFee + platformFee).toFixed(2));
+  const netAmount      = parseFloat((amount - commission).toFixed(2));
 
   const [result] = await pool.query(`
     INSERT INTO settlements
-      (tenant_id, vendor_id, order_id, ondc_order_id,
-       total_amount, buyer_app_fee, platform_commission, seller_payout,
-       status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW())
+      (tenant_id, vendor_id, ondc_order_id,
+       amount, commission, net_amount, currency,
+       status, settlement_date, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'INR', 'pending', CURDATE(), NOW())
     ON DUPLICATE KEY UPDATE updated_at = NOW()
   `, [
     order.tenant_id, order.vendor_id,
-    order.id, order.ondc_order_id,
-    total, buyerAppFee, platformFee, sellerPayout,
+    order.ondc_order_id,
+    amount, commission, netAmount,
   ]);
 
-  return { id: result.insertId, total_amount: total, buyer_app_fee: buyerAppFee, platform_commission: platformFee, seller_payout: sellerPayout };
+  return { id: result.insertId, amount, commission, net_amount: netAmount };
 };
 
 // Get Cashfree auth token
@@ -57,7 +61,7 @@ const processPayoutViaCashfree = async (settlement) => {
   try {
     const token    = await getCashfreeToken();
     const response = await axios.post(`${CASHFREE_API_URL}/payout/v1/directTransfer`, {
-      amount:       settlement.seller_payout,
+      amount:       settlement.net_amount,
       transferId:   `ONDC-${settlement.id}`,
       transferMode: 'IMPS',
       account:      vendor.bank_account,
@@ -71,10 +75,10 @@ const processPayoutViaCashfree = async (settlement) => {
 
     const utr = response.data?.data?.utr;
     await pool.query(
-      `UPDATE settlements SET status = 'processed', utr_number = ?, processed_at = NOW() WHERE id = ?`,
+      `UPDATE settlements SET status = 'completed', utr_number = ?, settlement_date = CURDATE() WHERE id = ?`,
       [utr, settlement.id]
     );
-    logger.info(`Settlement ${settlement.id} processed — UTR: ${utr}`);
+    logger.info(`Settlement ${settlement.id} completed — UTR: ${utr}`);
     return { utr };
   } catch (err) {
     await pool.query(
@@ -98,7 +102,7 @@ const generateDailySettlements = async () => {
       SELECT o.*,
         JSON_UNQUOTE(JSON_EXTRACT(o.payment, '$."@ondc/org/buyer_app_finder_fee_amount"')) as finder_fee_percent
       FROM ondc_orders o
-      LEFT JOIN settlements s ON s.order_id = o.id
+      LEFT JOIN settlements s ON s.ondc_order_id = o.ondc_order_id
       WHERE o.status = 'delivered'
         AND DATE(o.delivered_at) = ?
         AND s.id IS NULL

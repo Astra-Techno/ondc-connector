@@ -422,10 +422,20 @@ const saveONDCOrder = async (tenantId, orderData, rawPayload) => {
 
     if (!order) return;
 
-    const [vendor] = await pool.query(
-      'SELECT * FROM vendors WHERE tenant_id = ? LIMIT 1',
-      [tenantId]
-    );
+    const providerId = order?.provider?.id;
+    let [vendor] = providerId
+      ? await pool.query(
+          'SELECT * FROM vendors WHERE tenant_id = ? AND (ondc_provider_id = ? OR external_vendor_id = ? OR id = ?) LIMIT 1',
+          [tenantId, String(providerId), String(providerId), providerId]
+        )
+      : [[]];
+    // Fallback: single-vendor tenant
+    if (!vendor.length) {
+      [vendor] = await pool.query(
+        'SELECT * FROM vendors WHERE tenant_id = ? AND status = "active" LIMIT 1',
+        [tenantId]
+      );
+    }
 
     // Detect schema
     let hasExtendedSchema = false;
