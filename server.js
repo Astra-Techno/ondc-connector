@@ -64,6 +64,10 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use('/api/', limiter);
 
+// ─── Static files (site verification) ─────────────────────────────────────────
+const path = require('path');
+app.use(express.static(path.join(__dirname, 'public')));
+
 // ─── Health / verification ────────────────────────────────────────────────────
 const GIT_COMMIT = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { cwd: __dirname }).toString().trim(); } catch { return 'unknown'; }
@@ -152,40 +156,75 @@ app.delete('/debug/workbench', (req, res) => {
 });
 
 // ONDC subscription challenge-response
-// Registry calls this with an encrypted challenge; we decrypt and return the answer
-app.get('/on_subscribe', (req, res) => {
+// Registry POSTs encrypted challenge; we decrypt via X25519 shared secret + AES and return answer
+const handleOnSubscribe = (req, res) => {
   try {
-    const challenge = req.query.challenge;
+    logger.info('/on_subscribe called — method:', req.method, 'body:', JSON.stringify(req.body), 'query:', JSON.stringify(req.query));
+
+    const challenge = req.body?.challenge || req.query?.challenge;
     if (!challenge) {
       return res.json({ status: 'ok', subscriber_id: process.env.ONDC_SUBSCRIBER_ID });
     }
 
-    // Decrypt challenge using encryption private key (X25519 + AES)
     const encPrivKey = process.env.ONDC_ENCRYPTION_PRIVATE_KEY;
     if (!encPrivKey) {
       logger.warn('/on_subscribe: ONDC_ENCRYPTION_PRIVATE_KEY not set');
-      return res.json({ answer: challenge }); // Echo fallback (not secure)
+      return res.status(500).json({ error: 'encryption key not configured' });
     }
 
+    // ONDC production public key (X25519) — used for Diffie-Hellman shared secret
+    const ONDC_PUB_KEYS = {
+      prod:    'MCowBQYDK2VuAyEAwASk2D4O3p/tuD8f9sNQAQlwOU2w3DAumcOK9qHCFwI=',
+      preprod: 'MCowBQYDK2VuAyEARa/WcMCzNQp4DWjvTI4DK7vHL6EdaHqN4GjFIu9wxxM=',
+    };
+    const ondcPubKeyB64 = process.env.ONDC_REGISTRY_PUBLIC_KEY ||
+      (process.env.ONDC_REGISTRY_URL?.includes('prod.registry') ? ONDC_PUB_KEYS.prod : ONDC_PUB_KEYS.preprod);
+
     try {
-      // AES-256-ECB decrypt with key derived from encryption private key
-      const keyBuf    = Buffer.from(encPrivKey, 'base64').slice(0, 32);
-      const decipher  = require('crypto').createDecipheriv('aes-256-ecb', keyBuf, null);
+      const nodeCrypto = require('crypto');
+
+      // Build our X25519 private key from raw base64
+      const rawPriv = Buffer.from(encPrivKey, 'base64');
+      const privSeed = rawPriv.slice(rawPriv.length - 32); // last 32 bytes = raw key
+      const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
+      const privKeyObj = nodeCrypto.createPrivateKey({
+        key: Buffer.concat([X25519_PKCS8_PREFIX, privSeed]),
+        format: 'der', type: 'pkcs8',
+      });
+
+      // Build ONDC's X25519 public key
+      const ondcPubKey = nodeCrypto.createPublicKey({
+        key: Buffer.from(ondcPubKeyB64, 'base64'),
+        format: 'der', type: 'spki',
+      });
+
+      // Derive shared secret via X25519 Diffie-Hellman
+      const sharedSecret = nodeCrypto.diffieHellman({
+        privateKey: privKeyObj,
+        publicKey: ondcPubKey,
+      });
+
+      // AES-256-ECB decrypt using shared secret as key
+      const decipher = nodeCrypto.createDecipheriv('aes-256-ecb', sharedSecret, null);
       decipher.setAutoPadding(false);
       const decrypted = Buffer.concat([
         decipher.update(Buffer.from(challenge, 'base64')),
         decipher.final(),
       ]).toString('utf8').replace(/\0+$/, '');
+
+      logger.info('/on_subscribe decrypted answer:', decrypted);
       return res.json({ answer: decrypted });
     } catch (e) {
-      logger.warn('/on_subscribe decrypt failed:', e.message);
-      return res.json({ answer: challenge });
+      logger.error('/on_subscribe decrypt failed:', e.message, e.stack);
+      return res.status(500).json({ error: 'decrypt failed: ' + e.message });
     }
   } catch (err) {
     logger.error('/on_subscribe error:', err.message);
     return res.status(500).json({ error: 'on_subscribe failed' });
   }
-});
+};
+app.get('/on_subscribe', handleOnSubscribe);
+app.post('/on_subscribe', handleOnSubscribe);
 
 // ─── ONDC request/response logger (Pramaan calls only) ──────────────────────
 const PRAMAAN_BAP_ID = 'pramaan.ondc.org';
