@@ -5,7 +5,7 @@ const helmet     = require('helmet');
 const morgan     = require('morgan');
 const rateLimit  = require('express-rate-limit');
 const logger          = require('./src/utils/logger');
-const { ondcTrace }   = require('./src/utils/logger');
+const { ondcTrace, subscribeLog } = require('./src/utils/logger');
 const { buildAckBody } = require('./src/utils/response');
 const { connectDB } = require('./src/config/database');
 const { pushTxnLog, isLogPublisherConfigured, testAnalyticsPush, getTokenDiagnostics, getAnalyticsSubscriberId } = require('./src/services/ondc/logPublisher.service');
@@ -159,7 +159,7 @@ app.delete('/debug/workbench', (req, res) => {
 // Registry POSTs encrypted challenge; we decrypt via X25519 shared secret + AES and return answer
 const handleOnSubscribe = (req, res) => {
   try {
-    logger.info(`/on_subscribe called — method: ${req.method}, body: ${JSON.stringify(req.body)}, query: ${JSON.stringify(req.query)}`);
+    subscribeLog.info(`/on_subscribe called — method: ${req.method}, body: ${JSON.stringify(req.body)}, query: ${JSON.stringify(req.query)}`);
 
     const challenge = req.body?.challenge || req.query?.challenge;
     if (!challenge) {
@@ -168,7 +168,7 @@ const handleOnSubscribe = (req, res) => {
 
     const encPrivKey = process.env.ONDC_ENCRYPTION_PRIVATE_KEY;
     if (!encPrivKey) {
-      logger.warn('/on_subscribe: ONDC_ENCRYPTION_PRIVATE_KEY not set');
+      subscribeLog.warn('/on_subscribe: ONDC_ENCRYPTION_PRIVATE_KEY not set');
       return res.status(500).json({ error: 'encryption key not configured' });
     }
 
@@ -212,14 +212,14 @@ const handleOnSubscribe = (req, res) => {
         decipher.final(),
       ]).toString('utf8').replace(/\0+$/, '');
 
-      logger.info(`/on_subscribe decrypted answer: ${decrypted}`);
+      subscribeLog.info(`/on_subscribe decrypted answer: ${decrypted}`);
       return res.json({ answer: decrypted });
     } catch (e) {
-      logger.error(`/on_subscribe decrypt failed: ${e.message}`);
+      subscribeLog.error(`/on_subscribe decrypt failed: ${e.message}`);
       return res.status(500).json({ error: 'decrypt failed: ' + e.message });
     }
   } catch (err) {
-    logger.error('/on_subscribe error:', err.message);
+    subscribeLog.error(`/on_subscribe error: ${err.message}`);
     return res.status(500).json({ error: 'on_subscribe failed' });
   }
 };

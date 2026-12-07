@@ -43,5 +43,28 @@ const ondcTraceLogger = winston.createLogger({
   transports: [traceTransport]
 });
 
+// Separate subscribe logger for /on_subscribe and registry events
+const subscribeTransport = new winston.transports.DailyRotateFile({
+  filename: path.join('logs', 'subscribe-%DATE%.log'),
+  datePattern: 'YYYY-MM-DD',
+  maxFiles: '30d',
+  maxSize: '10m'
+});
+
+const subscribeLogger = winston.createLogger({
+  level: 'info',
+  format: logFormat,
+  transports: [
+    subscribeTransport,
+    new winston.transports.Console({
+      format: winston.format.combine(
+        winston.format.colorize(),
+        winston.format.simple()
+      )
+    })
+  ]
+});
+
 module.exports = logger;
 module.exports.ondcTrace = ondcTraceLogger;
+module.exports.subscribeLog = subscribeLogger;
