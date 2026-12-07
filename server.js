@@ -159,7 +159,7 @@ app.delete('/debug/workbench', (req, res) => {
 // Registry POSTs encrypted challenge; we decrypt via X25519 shared secret + AES and return answer
 const handleOnSubscribe = (req, res) => {
   try {
-    logger.info('/on_subscribe called — method:', req.method, 'body:', JSON.stringify(req.body), 'query:', JSON.stringify(req.query));
+    logger.info(`/on_subscribe called — method: ${req.method}, body: ${JSON.stringify(req.body)}, query: ${JSON.stringify(req.query)}`);
 
     const challenge = req.body?.challenge || req.query?.challenge;
     if (!challenge) {
@@ -212,10 +212,10 @@ const handleOnSubscribe = (req, res) => {
         decipher.final(),
       ]).toString('utf8').replace(/\0+$/, '');
 
-      logger.info('/on_subscribe decrypted answer:', decrypted);
+      logger.info(`/on_subscribe decrypted answer: ${decrypted}`);
       return res.json({ answer: decrypted });
     } catch (e) {
-      logger.error('/on_subscribe decrypt failed:', e.message, e.stack);
+      logger.error(`/on_subscribe decrypt failed: ${e.message}`);
       return res.status(500).json({ error: 'decrypt failed: ' + e.message });
     }
   } catch (err) {
