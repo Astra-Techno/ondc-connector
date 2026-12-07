@@ -466,17 +466,16 @@ const runMigrations = async () => {
   await addColumnIfMissing('ondc_transactions', 'response_payload', 'LONGTEXT NULL');
   await addColumnIfMissing('ondc_transactions', 'error_message', 'TEXT NULL');
   try {
-    // Existing installations used in/out. Keep both temporarily so MySQL can
-    // convert existing rows before narrowing the enum to the application values.
-    await pool.query(
-      "ALTER TABLE ondc_transactions MODIFY direction ENUM('in','out','inbound','outbound') NOT NULL DEFAULT 'outbound'"
+    // Only run direction migration if old enum values still exist
+    const [cols] = await pool.query(
+      "SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ondc_transactions' AND COLUMN_NAME = 'direction'"
     );
-    await pool.query(
-      "UPDATE ondc_transactions SET direction = CASE direction WHEN 'in' THEN 'inbound' WHEN 'out' THEN 'outbound' ELSE direction END"
-    );
-    await pool.query(
-      "ALTER TABLE ondc_transactions MODIFY direction ENUM('inbound','outbound') NOT NULL DEFAULT 'outbound'"
-    );
+    if (cols.length && cols[0].COLUMN_TYPE.includes("'in'")) {
+      await pool.query("ALTER TABLE ondc_transactions MODIFY direction ENUM('in','out','inbound','outbound') NOT NULL DEFAULT 'outbound'");
+      await pool.query("UPDATE ondc_transactions SET direction = CASE direction WHEN 'in' THEN 'inbound' WHEN 'out' THEN 'outbound' ELSE direction END");
+      await pool.query("ALTER TABLE ondc_transactions MODIFY direction ENUM('inbound','outbound') NOT NULL DEFAULT 'outbound'");
+      logger.info('ondc_transactions.direction migration completed');
+    }
   } catch (e) {
     logger.warn('ondc_transactions.direction migration:', e.message);
   }
