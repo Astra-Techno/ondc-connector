@@ -1,100 +1,14 @@
 const { pool } = require('../config/database');
 const { success, error } = require('../utils/response');
-const logger = require('../utils/logger');
 
-// Sync products
-const syncCatalog = async (req, res) => {
-  const tenant = req.tenant;
-  const { products } = req.body;
-
-  if (!products || !Array.isArray(products) || products.length === 0) {
-    return error(res, 'products array is required', 400);
-  }
-
-  let synced = 0, failed = 0;
-  const errors = [];
-
-  // Log sync start
-  const [syncLog] = await pool.query(`
-    INSERT INTO sync_logs (tenant_id, sync_type, status, total_items)
-    VALUES (?, 'catalog', 'pending', ?)
-  `, [tenant.id, products.length]);
-
-  for (const p of products) {
-    try {
-      if (!p.product_id || !p.name || !p.price) {
-        errors.push({ product_id: p.product_id, error: 'product_id, name and price required' });
-        failed++;
-        continue;
-      }
-
-      // Get vendor internal ID
-      const [vendor] = await pool.query(
-        'SELECT id FROM vendors WHERE tenant_id = ? AND external_vendor_id = ?',
-        [tenant.id, p.vendor_id || 'owner']
-      );
-
-      const vendorId = vendor.length ? vendor[0].id : null;
-
-      await pool.query(`
-        INSERT INTO products
-          (tenant_id, vendor_id, external_product_id, name, description, short_description,
-           sku, hsn_code, price, mrp, currency, stock, unit, category_id,
-           image_url, images, weight, weight_unit, is_returnable, is_cancellable,
-           return_window, time_to_ship, available_on_cod, is_active, ondc_sync_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-        ON DUPLICATE KEY UPDATE
-          name = VALUES(name),
-          description = VALUES(description),
-          price = VALUES(price),
-          mrp = VALUES(mrp),
-          stock = VALUES(stock),
-          images = VALUES(images),
-          is_active = VALUES(is_active),
-          ondc_sync_status = 'pending',
-          updated_at = NOW()
-      `, [
-        tenant.id, vendorId, p.product_id,
-        p.name, p.description || null, p.short_description || null,
-        p.sku || null, p.hsn_code || null,
-        p.price, p.mrp || p.price,
-        p.currency || 'INR', p.stock || 0,
-        p.unit || 'unit',
-        p.images && p.images[0] ? p.images[0] : null,
-        p.images ? JSON.stringify(p.images) : null,
-        p.weight || null, p.weight_unit || 'kg',
-        p.is_returnable ? 1 : 0,
-        p.is_cancellable !== false ? 1 : 0,
-        p.return_window || 'P1D',
-        p.time_to_ship || 'PT24H',
-        p.available_on_cod !== false ? 1 : 0,
-        p.is_active !== false ? 1 : 0
-      ]);
-
-      synced++;
-    } catch (err) {
-      console.error(`Product sync failed for ${p.product_id}:`, err.message);
-      errors.push({ product_id: p.product_id, error: err.message });
-      failed++;
-    }
-  }
-
-  // Update sync log
-  await pool.query(`
-    UPDATE sync_logs SET 
-      status = ?, synced_items = ?, failed_items = ?, completed_at = NOW()
-    WHERE id = ?
-  `, [failed === 0 ? 'success' : 'partial', synced, failed, syncLog.insertId]);
-
-  logger.info(`Catalog sync: ${synced} synced, ${failed} failed for tenant ${tenant.slug}`);
-
-  return success(res, {
-    total: products.length,
-    synced, failed,
-    ondc_pushed: synced,
-    errors
-  });
+// Which of these products came from CottKart: those are only changed there
+const fromCottkart = async (tenantId, ids) => {
+  if (!ids.length) return [];
+  const [rows] = await pool.query(
+    'SELECT external_product_id FROM products WHERE tenant_id = ? AND external_updated_at IS NOT NULL AND external_product_id IN (?)', [tenantId, ids.map(String)]);
+  return rows.map(r => r.external_product_id);
 };
+const refuse = (res, ids) => error(res, `From CottKart, change it there: ${ids.join(', ')}. Nothing was changed.`, 409);
 
 // Sync inventory only
 const syncInventory = async (req, res) => {
@@ -103,6 +17,13 @@ const syncInventory = async (req, res) => {
 
   if (!inventory || !Array.isArray(inventory)) {
     return error(res, 'inventory array is required', 400);
+  }
+
+  try {
+    const theirs = await fromCottkart(tenant.id, inventory.map(item => item?.product_id));
+    if (theirs.length) return refuse(res, theirs);
+  } catch (err) {
+    return error(res, err.message);
   }
 
   let updated = 0, failed = 0;
@@ -128,29 +49,30 @@ const syncInventory = async (req, res) => {
 const getProducts = async (req, res) => {
   try {
     const tenant = req.tenant;
-    const { vendor_id, ondc_sync_status, is_active, page = 1, limit = 50 } = req.query;
+    const { vendor_id, ondc_sync_status, is_active, search, validation_status, page = 1, limit = 50 } = req.query;
     const offset = (page - 1) * limit;
 
-    let query = `
-      SELECT p.*, v.business_name as vendor_name 
-      FROM products p 
+    let from = `
+      FROM products p
       LEFT JOIN vendors v ON v.id = p.vendor_id
       WHERE p.tenant_id = ?
     `;
     const params = [tenant.id];
 
     if (vendor_id) {
-      query += ' AND v.external_vendor_id = ?';
+      from += ' AND v.external_vendor_id = ?';
       params.push(vendor_id);
     }
-    if (ondc_sync_status) { query += ' AND p.ondc_sync_status = ?'; params.push(ondc_sync_status); }
-    if (is_active !== undefined) { query += ' AND p.is_active = ?'; params.push(is_active === 'true' ? 1 : 0); }
+    if (ondc_sync_status) { from += ' AND p.ondc_sync_status = ?'; params.push(ondc_sync_status); }
+    if (is_active !== undefined) { from += ' AND p.is_active = ?'; params.push(is_active === 'true' ? 1 : 0); }
+    if (search) { from += ' AND (p.name LIKE ? OR p.external_product_id = ?)'; params.push(`%${search}%`, search); }
+    if (validation_status === 'unchecked') from += ' AND p.validation_status IS NULL';
+    else if (validation_status) { from += ' AND p.validation_status = ?'; params.push(validation_status); }
 
-    query += ' ORDER BY p.created_at DESC LIMIT ? OFFSET ?';
-    params.push(parseInt(limit), parseInt(offset));
-
-    const [products] = await pool.query(query, params);
-    const [[{ count }]] = await pool.query('SELECT COUNT(*) as count FROM products WHERE tenant_id = ?', [tenant.id]);
+    const [products] = await pool.query(
+      `SELECT p.*, v.business_name as vendor_name, v.external_vendor_id ${from} ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), parseInt(offset)]);
+    const [[{ count }]] = await pool.query(`SELECT COUNT(*) as count ${from}`, params);
 
     return success(res, { products, total: count, page: parseInt(page), limit: parseInt(limit) });
   } catch (err) {
@@ -177,6 +99,8 @@ const getProduct = async (req, res) => {
 const deleteProduct = async (req, res) => {
   try {
     const tenant = req.tenant;
+    const theirs = await fromCottkart(tenant.id, [req.params.product_id]);
+    if (theirs.length) return refuse(res, theirs);
     await pool.query(
       'UPDATE products SET is_active = 0, updated_at = NOW() WHERE tenant_id = ? AND external_product_id = ?',
       [tenant.id, req.params.product_id]
@@ -187,4 +111,4 @@ const deleteProduct = async (req, res) => {
   }
 };
 
-module.exports = { syncCatalog, syncInventory, getProducts, getProduct, deleteProduct };
+module.exports = { syncInventory, getProducts, getProduct, deleteProduct };

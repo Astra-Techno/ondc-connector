@@ -1,18 +1,21 @@
-const axios = require('axios');
 const { v4: uuidv4 } = require('uuid');
 const fs   = require('fs');
 const path = require('path');
 const { pool } = require('../../config/database');
 const logger = require('../../utils/logger');
 const { createAuthHeader } = require('../../utils/crypto');
+const { postOutside } = require('../../utils/postOutside');
 const { pushTxnLog } = require('./logPublisher.service');
+const { toStatus, canMove } = require('./statusMap');
+const { isCertificationContext } = require('./workflowPolicy');
+const { emitTenantEvent } = require('../tenantWebhooks');
 
 // Workbench debug logger for outbound callbacks — appends to logs/workbench.log
 const wbLogFile = path.join(__dirname, '..', '..', '..', 'logs', 'workbench.log');
 const WORKBENCH_BAP_ID = process.env.WORKBENCH_BAP_ID || 'workbench.ondc.tech';
 const logWorkbenchOutbound = (callbackUrl, action, payload, responseData, error) => {
   try {
-    if (payload?.context?.bap_id !== WORKBENCH_BAP_ID) return;
+    if (payload?.context?.bap_id !== WORKBENCH_BAP_ID || !isCertificationContext(payload.context)) return;
     let entry = `\n${'='.repeat(80)}\n`;
     entry += `[${new Date().toISOString()}] OUT — ${action}\n`;
     entry += `${'='.repeat(80)}\n`;
@@ -43,8 +46,9 @@ const buildCallbackUrl = (bapUri, action) => {
 };
 
 // Build ONDC quote from selected items
-// Returns { quote, outOfStockItems } — outOfStockItems is an array of item IDs with insufficient stock
-const buildQuote = async (items, tenantId) => {
+// Returns { quote, outOfStockItems, unknownItems } — arrays of item IDs (unknown ones are also out of stock)
+// With a vendorId (live orders) only that vendor's active products count
+const buildQuote = async (items, tenantId, vendorId = null) => {
   const productIds = items.map(item => item.id);
 
   if (!productIds.length) {
@@ -60,13 +64,14 @@ const buildQuote = async (items, tenantId) => {
         ttl: 'P1D',
       },
       outOfStockItems: [],
+      unknownItems: [],
     };
   }
 
   const [products] = await pool.query(
     `SELECT external_product_id, name, price, stock FROM products
-     WHERE tenant_id = ? AND external_product_id IN (?)`,
-    [tenantId, productIds]
+     WHERE tenant_id = ? AND external_product_id IN (?)${vendorId ? ' AND vendor_id = ? AND is_active = 1' : ''}`,
+    [tenantId, productIds, ...(vendorId ? [vendorId] : [])]
   );
 
   const productMap = {};
@@ -149,6 +154,7 @@ const buildQuote = async (items, tenantId) => {
   return {
     quote: { price: { currency: 'INR', value: total }, breakup, ttl: 'P1D' },
     outOfStockItems,
+    unknownItems: productIds.filter(id => !productMap[id]),
   };
 };
 
@@ -188,18 +194,21 @@ const getTenantByBppId = async (bppId) => {
     if (rows.length) return { ...rows[0], tenant_id: rows[0].id };
   }
 
-  const [fallback] = await pool.query(`${baseQuery} LIMIT 1`);
-  return fallback.length ? { ...fallback[0], tenant_id: fallback[0].id } : null;
+  // An unknown seller id is only ours when there is one tenant; with more it must not reach the wrong one
+  const [fallback] = await pool.query(`${baseQuery} ORDER BY t.id LIMIT 2`);
+  return fallback.length && (!bppId || fallback.length === 1) ? { ...fallback[0], tenant_id: fallback[0].id } : null;
 };
 
-// Send async callback to BAP with retry (3 attempts, exponential backoff)
-const sendCallback = async (bapUri, action, context, message, ondcConfig, retries = 3) => {
+// Send async callback to BAP with retry (3 attempts, exponential backoff).
+// Returns the buyer app's answer plus { acked, nackCode, httpStatus }:
+//   ACK → acked:true | NACK → acked:false + nackCode | no answer → acked:false + httpStatus null
+const sendCallback = async (bapUri, action, context, message, ondcConfig, retries = 3, extraHeaders = {}) => {
   const config = resolveOndcConfig(ondcConfig);
   const callbackUrl = buildCallbackUrl(bapUri, action);
 
   if (!callbackUrl) {
     logger.error(`sendCallback: no bap_uri for ${action}`, { txn: context?.transaction_id });
-    return;
+    return { acked: false, nackCode: null, httpStatus: null };
   }
 
   if (!config.signing_private_key) {
@@ -239,9 +248,12 @@ const sendCallback = async (bapUri, action, context, message, ondcConfig, retrie
     ...(topLevelError ? { error: topLevelError } : {}),
   };
 
-  // Log outbound transaction
-  try {
-    await pool.query(
+  // Log outbound transaction; the row id is used to record the answer on exactly this row
+  // (none for the registry crawler: it searches all day and would fill the table with catalogs)
+  let logId = null;
+  const toCrawler = action === 'on_search' && /(^|\.)gcr\.ondc\.org$/.test(context?.bap_id || '');
+  if (!toCrawler) try {
+    const [inserted] = await pool.query(
       `INSERT INTO ondc_transactions
          (tenant_id, action, direction, transaction_id, message_id, bap_id, request_payload, status)
        VALUES (?, ?, 'outbound', ?, ?, ?, ?, 'pending')`,
@@ -254,13 +266,21 @@ const sendCallback = async (bapUri, action, context, message, ondcConfig, retrie
         JSON.stringify(payload),
       ]
     );
+    logId = inserted.insertId;
   } catch (e) {
     logger.warn(`Transaction log insert failed: ${e.message}`);
   }
+  const logAnswer = (status, answer, errorMessage = null) => {
+    if (!logId) return;
+    pool.query(
+      'UPDATE ondc_transactions SET status = ?, response_payload = ?, error_message = ? WHERE id = ?',
+      [status, answer === undefined ? null : JSON.stringify(answer), errorMessage, logId]
+    ).catch(e => logger.warn(`Transaction log update failed: ${e.message}`));
+  };
 
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      const headers = { 'Content-Type': 'application/json' };
+      const headers = { 'Content-Type': 'application/json', ...extraHeaders };
       try {
         if (config.signing_private_key) {
           headers['Authorization'] = createAuthHeader(
@@ -274,56 +294,106 @@ const sendCallback = async (bapUri, action, context, message, ondcConfig, retrie
         logger.error(`Auth header failed for ${action}:`, e.message);
       }
 
-      const response = await axios.post(callbackUrl, payload, { headers, timeout: 30000 });
+      const response = await postOutside(callbackUrl, payload, { headers, timeout: 30000 });
       logger.info(`${action} → ${callbackUrl} [${response.status}]`, {
         txn: payload.context?.transaction_id,
         contextKeys: Object.keys(payload.context || {}),
         hasOrder: !!payload.message?.order,
-        response: response.data,
+        ack: response.data?.message?.ack?.status,
       });
       logWorkbenchOutbound(callbackUrl, action, payload, response.data, null);
 
       pushTxnLog(action, payload).catch(() => {});
 
-      pool.query(
-        `UPDATE ondc_transactions SET status = 'success', response_payload = ?
-         WHERE transaction_id = ? AND action = ? AND direction = 'outbound'`,
-        [JSON.stringify(response.data), context?.transaction_id, action]
-      ).catch(() => {});
+      const ackStatus = response.data?.message?.ack?.status;
+      const nackCode = ackStatus === 'NACK'
+        ? String(response.data?.error?.code || response.data?.message?.error?.code || '') || null
+        : null;
+      if (ackStatus === 'NACK') {
+        logger.warn(`${action} was NACKed by ${context?.bap_id} [${nackCode || 'no code'}]`, { txn: context?.transaction_id });
+      }
+      logAnswer(ackStatus === 'NACK' ? 'failed' : 'success', response.data, ackStatus === 'NACK' ? `NACK ${nackCode || ''}`.trim() : null);
 
-      return response.data;
+      return { ...response.data, acked: ackStatus === 'ACK', nackCode, httpStatus: response.status };
     } catch (err) {
       const status = err.response?.status;
       const detail = err.response?.data ? JSON.stringify(err.response.data).slice(0, 200) : err.message;
-      logger.warn(`${action} attempt ${attempt}/${retries} failed [${status || 'no-response'}]: ${detail}`);
+      // The answer may repeat buyer data, so it goes to ondc_transactions only
+      const code = err.response?.data?.error?.code || err.response?.data?.message?.error?.code;
+      const reason = `${err.message}${code ? `, code ${String(code).slice(0, 20)}` : ''}`;
+      logger.warn(`${action} attempt ${attempt}/${retries} failed [${status || 'no-response'}]: ${reason}`);
       if (attempt < retries) {
         await new Promise(r => setTimeout(r, 1000 * attempt));
       } else {
-        logger.error(`${action} callback failed after ${retries} attempts → ${callbackUrl} [${status || 'no-response'}]: ${detail}`);
+        logger.error(`${action} callback failed after ${retries} attempts → ${callbackUrl} [${status || 'no-response'}]: ${reason}`);
         logWorkbenchOutbound(callbackUrl, action, payload, err.response?.data, detail);
         // Push to N.O. even on HTTP failure — Pramaan may verify via N.O. logs
         pushTxnLog(action, payload).catch(() => {});
-        pool.query(
-          `UPDATE ondc_transactions SET status = 'failed'
-           WHERE transaction_id = ? AND action = ? AND direction = 'outbound'`,
-          [context?.transaction_id, action]
-        ).catch(() => {});
+        logAnswer('failed', err.response?.data, detail);
+        return {
+          acked: false,
+          nackCode: String(err.response?.data?.error?.code || err.response?.data?.message?.error?.code || '') || null,
+          httpStatus: status || null,
+        };
       }
     }
   }
 };
 
-// Update ONDC order status in DB (also sets timestamp columns)
-const updateOrderStatus = async (ondcOrderId, status) => {
-  let extraSql = '';
-  if (status === 'delivered') extraSql = ', delivered_at = NOW()';
-  if (status === 'cancelled') extraSql = ', cancelled_at = NOW()';
-  if (status === 'shipped')   extraSql = ', shipped_at = NOW()';
+// A stored order with its vendor, or null. With a tenantId, only an order of that tenant.
+const findOrder = async (ondcOrderId, tenantId = null) => {
+  const [[row]] = await pool.query('SELECT * FROM ondc_orders WHERE ondc_order_id = ? AND (? IS NULL OR tenant_id = ?)', [ondcOrderId, tenantId, tenantId]);
+  if (!row) return null;
+  const [[vendor]] = await pool.query('SELECT * FROM vendors WHERE id = ?', [row.vendor_id]);
+  return { row, vendor: vendor || null };
+};
 
-  await pool.query(
-    `UPDATE ondc_orders SET status = ?, updated_at = NOW()${extraSql} WHERE ondc_order_id = ?`,
-    [status, ondcOrderId]
-  );
+// Kept so the same answer can be repeated, and so later callbacks use the agreed quote
+const saveConfirmation = (ondcOrderId, message) =>
+  pool.query('UPDATE ondc_orders SET on_confirm = ? WHERE ondc_order_id = ?', [JSON.stringify(message), ondcOrderId]);
+
+const STATUS_TIMESTAMP = { shipped: 'shipped_at', delivered: 'delivered_at', cancelled: 'cancelled_at', rto_initiated: 'cancelled_at' };
+
+// The only way an order changes status. Moves forward only (statusMap.canMove) and records who did it.
+// callback: true also records, in the same transaction, that the buyer app must be told (orderEvents.js sends it).
+// callback: { message_id } does too, as the answer to that request.
+// Returns { found, changed, from, to }.
+const updateOrderStatus = async (ondcOrderId, newStatus, { source = 'ondc', detail = null, tenantId = null, callback = false } = {}) => {
+  const to = toStatus(newStatus);
+  if (!to) throw new Error(`Unknown order status: ${newStatus}`);
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [[row]] = await conn.query(
+      'SELECT id, status, tenant_id, transaction_id, is_test, cancel_reason_code, cancelled_by FROM ondc_orders WHERE ondc_order_id = ? AND (? IS NULL OR tenant_id = ?) FOR UPDATE',
+      [ondcOrderId, tenantId, tenantId]
+    );
+    const from = toStatus(row?.status) || 'confirmed';
+    if (!row || !canMove(from, to)) {
+      await conn.rollback();
+      if (row && from !== to) logger.warn(`Order ${ondcOrderId}: ${from} → ${to} refused (${source})`);
+      return { found: !!row, changed: false, from, to };
+    }
+    const stamp = STATUS_TIMESTAMP[to] ? `, ${STATUS_TIMESTAMP[to]} = NOW()` : '';
+    await conn.query(`UPDATE ondc_orders SET status = ?, updated_at = NOW()${stamp} WHERE id = ?`, [to, row.id]);
+    await conn.query(
+      'INSERT INTO ondc_order_events (ondc_order_id, from_status, to_status, source, detail, callback, callback_message) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [ondcOrderId, from, to, source, detail && String(detail).slice(0, 500), callback ? 'pending' : null,
+        callback?.message_id ? JSON.stringify(callback) : null]
+    );
+    await conn.commit();
+    if (to === 'cancelled' && from !== 'created' && !row.is_test) emitTenantEvent(row.tenant_id, 'order.cancelled', {
+      ondc_order_id: ondcOrderId, transaction_id: row.transaction_id, status: to, previous_status: from,
+      reason_code: row.cancel_reason_code, cancelled_by: row.cancelled_by, source,
+    });
+    return { found: true, changed: true, from, to };
+  } catch (e) {
+    await conn.rollback().catch(() => {});
+    throw e;
+  } finally {
+    conn.release();
+  }
 };
 
 module.exports = {
@@ -332,6 +402,8 @@ module.exports = {
   getTenantByBppId,
   sendCallback,
   updateOrderStatus,
+  findOrder,
+  saveConfirmation,
   resolveOndcConfig,
   buildCallbackUrl,
   logWorkbenchOutbound,

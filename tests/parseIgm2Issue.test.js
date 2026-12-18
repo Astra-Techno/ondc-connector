@@ -255,6 +255,11 @@ function test7_actors() {
   console.log('  PASS: test7_actors');
 }
 
+// ── 1.0 sends the description as an object ──
+for (const [description, expected] of [[{ short_desc: 'broken', long_desc: 'x' }, 'broken'], [{}, null], ['plain', 'plain'], [undefined, null]]) {
+  assert.strictEqual(parseIgm2Issue({ message: { issue: { description } } }).shortDesc, expected);
+}
+
 // ── Test 8: Closure feedback extraction ──
 function test8_closureFeedback() {
   // Payload without closure feedback

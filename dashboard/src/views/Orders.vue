@@ -37,6 +37,7 @@ const copied = ref(null)
 
 const statusOptions = [
   { value: '',          label: 'All Status' },
+  { value: 'created', label: 'Created' },
   { value: 'confirmed', label: 'Confirmed' },
   { value: 'packed',    label: 'Packed' },
   { value: 'shipped',   label: 'Shipped' },
@@ -50,9 +51,10 @@ const fulfillmentOptions = [
   { value: 'Buyer-Delivery', label: 'Buyer-Delivery' },
 ]
 
-const updateStatuses = ['confirmed', 'packed', 'shipped', 'delivered', 'cancelled', 'returned']
+const updateStatuses = ['confirmed', 'packed', 'shipped', 'delivered', 'cancelled']
 
 const statusBadge = {
+  created: 'bg-gray-100 text-gray-700',
   confirmed: 'bg-blue-100 text-blue-700',
   packed:    'bg-yellow-100 text-yellow-700',
   shipped:   'bg-orange-100 text-orange-700',
@@ -122,7 +124,7 @@ async function openDetail(order) {
 
   if (order.ondc_order_id) {
     loadingTimeline.value = true
-    const { data } = await get(`/orders/${order.ondc_order_id}/timeline`)
+    const { data } = await get(`/orders/${encodeURIComponent(order.ondc_order_id)}/timeline`)
     timeline.value = data || []
     loadingTimeline.value = false
   }
@@ -131,7 +133,7 @@ async function openDetail(order) {
 async function fetchLogs() {
   if (!selected.value?.ondc_order_id) return
   if (protocolLogs.value.length) { showLogs.value = !showLogs.value; return }
-  const { data } = await get(`/orders/${selected.value.ondc_order_id}/logs`)
+  const { data } = await get(`/orders/${encodeURIComponent(selected.value.ondc_order_id)}/logs`)
   protocolLogs.value = data || []
   showLogs.value = true
 }
@@ -148,7 +150,7 @@ function closeDetail() {
 async function saveStatus() {
   if (!selected.value || newStatus.value === selected.value.status) return
   updatingStatus.value = true
-  const { error: e } = await put(`/orders/${selected.value.ondc_order_id}/status`, { status: newStatus.value })
+  const { error: e } = await put(`/orders/${encodeURIComponent(selected.value.ondc_order_id)}/status`, { status: newStatus.value })
   if (e) { toast.error(e) }
   else {
     toast.success('Order status updated')
@@ -337,6 +339,9 @@ onUnmounted(() => clearInterval(timer))
                   {{ selected.fulfillment_type || 'Delivery' }}
                 </span>
               </div>
+              <button v-if="selected?.ondc_order_id" @click="router.push(`/orders/${encodeURIComponent(selected.ondc_order_id)}`)" class="ml-auto mr-3 text-sm text-green-700 hover:underline">
+                Status history and delivery
+              </button>
               <button @click="closeDetail" class="rounded-lg p-1.5 text-gray-400 hover:bg-gray-100">
                 <X class="h-4 w-4" />
               </button>
@@ -527,7 +532,8 @@ onUnmounted(() => clearInterval(timer))
               <!-- Status update -->
               <div>
                 <h3 class="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-500">Update Status</h3>
-                <div class="flex gap-3">
+                <p v-if="!selected.is_test" class="text-sm text-gray-500">This is a live order. Change its status in CottKart; it is updated here by itself.</p>
+                <div v-else class="flex gap-3">
                   <select v-model="newStatus"
                     class="flex-1 rounded-lg border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500">
                     <option v-for="s in updateStatuses" :key="s" :value="s" class="capitalize">{{ s }}</option>

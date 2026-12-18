@@ -1,15 +1,19 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
 import { get } from '@/utils/api'
+import EligibilityBadge from '@/components/EligibilityBadge.vue'
 import { Package, Search, AlertCircle, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-vue-next'
 
+const route = useRoute()
 const loading = ref(true)
 const error = ref(null)
 const products = ref([])
 const total = ref(0)
 const search = ref('')
-const vendorFilter = ref('')
+const vendorFilter = ref(route.query.vendor || '')
 const syncFilter = ref('')
+const eligibilityFilter = ref(route.query.ondc || '')
 const page = ref(1)
 const perPage = 50
 const vendors = ref([])
@@ -19,6 +23,13 @@ const syncOptions = [
   { value: 'synced', label: 'Synced' },
   { value: 'pending', label: 'Pending' },
   { value: 'failed', label: 'Failed' },
+]
+
+const eligibilityOptions = [
+  { value: '', label: 'All' },
+  { value: 'ok', label: 'On ONDC' },
+  { value: 'excluded', label: 'Excluded' },
+  { value: 'unchecked', label: 'Not checked' },
 ]
 
 const syncBadge = {
@@ -41,9 +52,10 @@ async function fetchProducts() {
   const { data, error: err } = await get('/catalog/products', {
     search: search.value || undefined,
     vendor_id: vendorFilter.value || undefined,
-    sync_status: syncFilter.value || undefined,
+    ondc_sync_status: syncFilter.value || undefined,
+    validation_status: eligibilityFilter.value || undefined,
     page: page.value,
-    per_page: perPage,
+    limit: perPage,
   })
   if (err) { error.value = err }
   else {
@@ -54,7 +66,7 @@ async function fetchProducts() {
 }
 
 async function fetchVendors() {
-  const { data } = await get('/vendors', { per_page: 200 })
+  const { data } = await get('/vendors', { limit: 200 })
   vendors.value = data?.vendors || data?.data || []
 }
 
@@ -97,10 +109,13 @@ onMounted(() => { fetchProducts(); fetchVendors() })
       </div>
       <select v-model="vendorFilter" @change="onFilter" class="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
         <option value="">All Vendors</option>
-        <option v-for="v in vendors" :key="v.id" :value="v.id">{{ v.business_name }}</option>
+        <option v-for="v in vendors" :key="v.id" :value="v.external_vendor_id">{{ v.business_name }}</option>
       </select>
       <select v-model="syncFilter" @change="onFilter" class="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
         <option v-for="opt in syncOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+      </select>
+      <select v-model="eligibilityFilter" @change="onFilter" aria-label="ONDC eligibility" class="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
+        <option v-for="opt in eligibilityOptions" :key="opt.value" :value="opt.value">ONDC: {{ opt.label }}</option>
       </select>
     </div>
 
@@ -120,7 +135,7 @@ onMounted(() => { fetchProducts(); fetchVendors() })
               <th class="px-5 py-3 text-left font-medium">Stock</th>
               <th class="px-5 py-3 text-left font-medium">Sync Status</th>
               <th class="px-5 py-3 text-left font-medium">Last Synced</th>
-              <th class="px-5 py-3 text-left font-medium">Actions</th>
+              <th class="px-5 py-3 text-left font-medium">ONDC</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-50">
@@ -133,7 +148,7 @@ onMounted(() => { fetchProducts(); fetchVendors() })
             </template>
             <template v-else-if="products.length">
               <tr v-for="p in products" :key="p.id" class="hover:bg-gray-50/50">
-                <td class="px-5 py-3 font-mono text-xs text-gray-500">{{ p.id }}</td>
+                <td class="px-5 py-3 font-mono text-xs text-gray-500">{{ p.external_product_id }}</td>
                 <td class="px-5 py-3 font-medium text-gray-900 max-w-[180px] truncate">{{ p.name }}</td>
                 <td class="px-5 py-3 text-gray-600">{{ p.vendor_name || '—' }}</td>
                 <td class="px-5 py-3 text-gray-700">₹{{ p.price }}</td>
@@ -147,9 +162,14 @@ onMounted(() => { fetchProducts(); fetchVendors() })
                 </td>
                 <td class="px-5 py-3 text-gray-500">{{ formatDate(p.last_synced_at) }}</td>
                 <td class="px-5 py-3">
-                  <button class="rounded-lg border border-gray-200 px-3 py-1 text-xs text-gray-600 hover:border-green-400 hover:text-green-600">
-                    View
-                  </button>
+                  <EligibilityBadge :status="p.validation_status" />
+                  <ul v-if="p.validation_errors?.length" class="mt-1 list-inside list-disc text-xs text-red-600">
+                    <li v-for="e in p.validation_errors" :key="e">{{ e }}</li>
+                  </ul>
+                  <div v-if="p.rejection_reason" class="mt-1 text-xs text-orange-700">
+                    Refused by {{ p.rejection_reason.bap_id || 'a buyer app' }} on {{ formatDate(p.rejection_reason.received_at) }}:
+                    <span class="break-all">{{ (p.rejection_reason.errors || []).map(e => e.message || JSON.stringify(e)).join('; ') }}</span>
+                  </div>
                 </td>
               </tr>
             </template>

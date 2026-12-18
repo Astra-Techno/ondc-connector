@@ -53,14 +53,15 @@ const ack = async (res, context = null, status = 'ACK') => {
   return res.status(200).json(body);
 };
 
-const nack = (res, context = null, errorOrMessage = 'Order cannot be cancelled at this stage') => {
+const nack = (res, context = null, errorOrMessage = 'Order cannot be cancelled at this stage', httpStatus = 200) => {
   const body = buildAckBody(context, 'NACK');
   if (typeof errorOrMessage === 'object' && errorOrMessage.code) {
     body.message.error = { type: errorOrMessage.type, code: errorOrMessage.code, message: errorOrMessage.message };
+    if (errorOrMessage.tags) body.message.ack.tags = errorOrMessage.tags;
   } else {
     body.message.error = { type: 'DOMAIN-ERROR', code: '30000', message: String(errorOrMessage) };
   }
-  return res.status(200).json(body);
+  return res.status(httpStatus).json(body);
 };
 
 module.exports = { success, error, ack, nack, buildAckBody };

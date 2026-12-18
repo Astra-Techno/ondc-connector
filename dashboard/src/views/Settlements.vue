@@ -74,14 +74,14 @@ const vendorSummary = computed(() => {
   for (const s of settlements.value) {
     const name = s.vendor_name || 'Unknown Vendor'
     if (!map[name]) map[name] = { vendor_name: name, total_amount: 0, total_commission: 0, total_net: 0, count: 0, pending: 0, completed: 0 }
-    map[name].total_amount += parseFloat(s.amount || 0)
-    map[name].total_commission += parseFloat(s.commission || 0)
-    map[name].total_net += parseFloat(s.net_amount || 0)
+    map[name].total_amount += toPaise(s.amount)
+    map[name].total_commission += toPaise(s.commission)
+    map[name].total_net += toPaise(s.net_amount)
     map[name].count++
     if (s.status === 'pending') map[name].pending++
     if (s.status === 'completed') map[name].completed++
   }
-  return Object.values(map)
+  return Object.values(map).map(v => ({ ...v, total_amount: v.total_amount / 100, total_commission: v.total_commission / 100, total_net: v.total_net / 100 }))
 })
 
 const filteredRecon = computed(() => {
@@ -90,7 +90,9 @@ const filteredRecon = computed(() => {
 })
 
 // ─── Formatting ──────────────────────────────────────────────────────
+const toPaise = v => Math.round(Number(v || 0) * 100)
 function fmtCurrency(v) {
+  if (v === null) return '—' // not known yet
   return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v || 0)
 }
 function fmtDate(d) {
@@ -167,15 +169,6 @@ async function handleSimulateRetry(id) {
   if (detailOpen.value && detail.value?.id === id) openDetail({ id })
 }
 
-async function handleRealProcess(id) {
-  if (!confirm('WARNING: This will attempt a REAL payout via Cashfree. Are you sure?')) return
-  processing.value = id
-  const { data, error: err } = await post(`/settlements/${id}/process`)
-  if (err) toast.error(err)
-  else { toast.success('Payout initiated'); await refresh() }
-  processing.value = null
-}
-
 async function seedDemo() {
   if (!confirm('Insert demo settlement data with reconciliation scenarios?')) return
   seeding.value = true
@@ -246,7 +239,6 @@ onMounted(async () => {
         <p class="text-sm font-semibold text-amber-800">DEMO MODE — Simulated transactions</p>
         <p class="text-xs text-amber-600">No real payouts or settlements are performed. All demo records are prefixed with DEMO-.</p>
       </div>
-      <span v-if="stats && !stats.live_payouts_enabled" class="ml-auto rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700">PAYOUTS DISABLED</span>
     </div>
 
     <!-- Header -->
@@ -373,11 +365,7 @@ onMounted(async () => {
                 </template>
                 <!-- Real settlements -->
                 <template v-else>
-                  <button v-if="s.status === 'pending'" @click="handleRealProcess(s.id)" :disabled="processing === s.id"
-                    class="rounded-lg bg-green-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-green-700 disabled:opacity-50">
-                    {{ processing === s.id ? 'Processing…' : 'Pay Out' }}
-                  </button>
-                  <span v-else-if="s.utr_number" class="font-mono text-xs text-gray-500">{{ s.utr_number }}</span>
+                  <span v-if="s.utr_number" class="font-mono text-xs text-gray-500">{{ s.utr_number }}</span>
                 </template>
               </td>
             </tr>
@@ -467,14 +455,14 @@ onMounted(async () => {
                 </td>
                 <td class="px-4 py-3 text-gray-700">{{ r.vendor_name || '—' }}</td>
                 <td class="px-4 py-3 text-right font-medium text-gray-900">{{ fmtCurrency(r.expected_amount) }}</td>
-                <td class="px-4 py-3 text-right font-medium" :class="r.received_amount != r.expected_amount ? 'text-red-600' : 'text-green-600'">{{ fmtCurrency(r.received_amount) }}</td>
+                <td class="px-4 py-3 text-right font-medium" :class="r.expected_amount !== null && r.received_amount != r.expected_amount ? 'text-red-600' : 'text-green-600'">{{ fmtCurrency(r.received_amount) }}</td>
                 <td class="px-4 py-3 text-right font-mono text-xs" :class="parseFloat(r.difference) < 0 ? 'text-red-600' : parseFloat(r.difference) > 0 ? 'text-orange-600' : 'text-green-600'">
                   {{ parseFloat(r.difference) > 0 ? '+' : '' }}{{ fmtCurrency(r.difference) }}
                 </td>
                 <td class="px-4 py-3"><span :class="['rounded-full px-2 py-0.5 text-xs font-medium capitalize', reconStatusClass[r.recon_status]]">{{ r.recon_status?.replace('_',' ') }}</span></td>
                 <td class="px-4 py-3"><span :class="['rounded-full px-2 py-0.5 text-xs font-medium capitalize', investigationClass[r.investigation_status]]">{{ r.investigation_status }}</span></td>
                 <td class="px-4 py-3">
-                  <button v-if="r.recon_status !== 'matched' && r.recon_status !== 'pending'" @click="openInvestigation(r)"
+                  <button v-if="(r.recon_status !== 'matched' && r.recon_status !== 'pending') || r.accord === 0" @click="openInvestigation(r)"
                     class="rounded-lg border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50 flex items-center gap-1">
                     <Search class="h-3 w-3" /> Investigate
                   </button>
@@ -547,8 +535,12 @@ onMounted(async () => {
             <div class="rounded-lg bg-gray-50 p-4 space-y-2">
               <h3 class="text-xs font-semibold text-gray-700 uppercase tracking-wide">Financial Breakdown</h3>
               <div class="flex justify-between text-sm"><span class="text-gray-500">Order Amount</span><span class="font-medium">{{ fmtCurrency(detail.amount) }}</span></div>
-              <div class="flex justify-between text-sm"><span class="text-gray-500">Commission (Finder Fee + Platform)</span><span class="text-red-600">-{{ fmtCurrency(detail.commission) }}</span></div>
+              <div v-if="parseFloat(detail.refund_amount)" class="flex justify-between text-sm"><span class="text-gray-500">Refunded (already taken off)</span><span>{{ fmtCurrency(detail.refund_amount) }}</span></div>
+              <div class="flex justify-between text-sm"><span class="text-gray-500">Commission (Finder Fee)</span><span class="text-red-600">-{{ fmtCurrency(detail.commission) }}</span></div>
               <div class="border-t border-gray-200 pt-2 flex justify-between text-sm font-semibold"><span>Net Seller Payable</span><span class="text-green-700">{{ fmtCurrency(detail.net_amount) }}</span></div>
+              <div v-if="parseFloat(detail.adjustment_amount)" class="flex justify-between text-sm"><span class="text-gray-500">Adjustment after payout</span><span class="text-red-600">{{ fmtCurrency(detail.adjustment_amount) }}</span></div>
+              <div v-if="detail.paid_amount !== null" class="flex justify-between text-sm"><span class="text-gray-500">Paid by CottKart</span><span>{{ fmtCurrency(detail.paid_amount) }}</span></div>
+              <div v-for="f in detail.refunds" :key="f.id" class="flex justify-between text-xs text-gray-500"><span>Refund: {{ f.reason || '—' }} <span class="font-mono">{{ f.utr }}</span></span><span>{{ fmtCurrency(f.amount) }}</span></div>
             </div>
 
             <!-- Settlement info -->

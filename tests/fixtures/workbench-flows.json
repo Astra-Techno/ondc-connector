@@ -1,0 +1,1083 @@
+{
+  "source": "https://github.com/ONDC-Official/automation-specifications",
+  "branch": "release-eks-RET10-1.2.0",
+  "commit": "09372adea840b3026fc4b4e53330f1dcf4c7aa11",
+  "flows": {
+    "Buyer_Initiated_Return__Full_Order_and_Partial_Order_": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_accepted",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_order_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "update",
+        "action": "update_return",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_update",
+        "action": "on_update_return_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_update",
+        "action": "on_update_return_approved",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_update",
+        "action": "on_update_return_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "update",
+        "action": "update_settlement_trail",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_update",
+        "action": "on_update_return_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Buyer_Side_Order_Cancellation": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "cancel",
+        "action": "cancel",
+        "unsolicited": false,
+        "validatorSha256": "c1240543c4dec92ca24e38c5cb2c59b060686b643b79039d032146463d473f34"
+      },
+      {
+        "api": "on_cancel",
+        "action": "on_cancel",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Catalog_Rejection_Flow": [
+      {
+        "api": "search",
+        "action": "search_1",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_search",
+        "action": "on_search1",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "catalog_rejection",
+        "action": "catalog_rejection",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Discovery_Flow_incremental_catalog_refresh_pull": [
+      {
+        "api": "search",
+        "action": "search_1",
+        "unsolicited": false,
+        "validatorSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "api": "on_search",
+        "action": "on_search1",
+        "unsolicited": false,
+        "validatorSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "api": "search",
+        "action": "search_inc_pull",
+        "unsolicited": false,
+        "validatorSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "api": "on_search",
+        "action": "on_search_inc_pull",
+        "unsolicited": false,
+        "validatorSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "Merchant_Side_RTO_and_Part_Order_Cancellation_Flow": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_update",
+        "action": "on_update_part_cancel",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "update",
+        "action": "update_settlement_trail",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_cancel",
+        "action": "on_cancel_rto",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "update",
+        "action": "update_settlement_trail",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_rto_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Order_to_confirm_to_fulfillment__Prepaid_": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_accepted",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "track",
+        "action": "track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_track",
+        "action": "on_track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_order_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Order_to_confirm_to_fulfillment__Prepaid_with_igm_1.0.0": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_accepted",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "track",
+        "action": "track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_track",
+        "action": "on_track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_order_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "issue",
+        "action": "issue_open_100",
+        "unsolicited": false,
+        "validatorSha256": "dca3b678e4778780dda156a88132589b4aba8780b205cc20d084d8cdebef6514"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_processing_100",
+        "unsolicited": false,
+        "validatorSha256": "c7669664f63663645f81a8818028b77fccc9960f930fb7977be4f0781ba3ee3b"
+      },
+      {
+        "api": "on_issue_status",
+        "action": "on_issue_resolved_100",
+        "unsolicited": true,
+        "validatorSha256": "b368498b715225fbbb1af1d414b30e2f0c7b5a240678248a5d4b930d3102296c"
+      },
+      {
+        "api": "issue",
+        "action": "issue_close_100",
+        "unsolicited": false,
+        "validatorSha256": "6a007b1de3408c0902001ee3daa13222025c1c1bc71b78aa67d9c13cce8e5bf9"
+      }
+    ],
+    "Order_to_confirm_to_fulfillment__Prepaid_with_IGM_No_Action_v-2.0.0": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_accepted",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "track",
+        "action": "track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_track",
+        "action": "on_track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_order_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "issue",
+        "action": "issue_open_2",
+        "unsolicited": false,
+        "validatorSha256": "ce6a0bc4e646bea0510b70474a2bd800e8e7e6a8856a046ee21882bab5c6dd82"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_processing",
+        "unsolicited": false,
+        "validatorSha256": "727627fc7bb5c6152aae694a82565ceecfb59e48fa4850a1d06e4e4bca9cd39c"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolution_igm_3",
+        "unsolicited": true,
+        "validatorSha256": "99a4ca5a83dd0804a43aac428a2ec7622fbe15e8e257b632a10256795a1286c1"
+      },
+      {
+        "api": "issue",
+        "action": "issue_resolution_accept_igm_3",
+        "unsolicited": false,
+        "validatorSha256": "19b03a4c1b2352fc3d0f73fd825369f8625ca8a2eed4e048fe7bb16eee3dacba"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolved_igm_3",
+        "unsolicited": false,
+        "validatorSha256": "b1bad482c13fab440c5bf4ccfbbfdd60b7e1b9a496b7b9848fe0c5727724f243"
+      },
+      {
+        "api": "issue",
+        "action": "issue_close_igm_3",
+        "unsolicited": false,
+        "validatorSha256": "27194330b77d9c139662075827ccaea80013bb50a7656e21e5aa7d67611c78a6"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_igm_3",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Order_to_confirm_to_fulfillment__Prepaid_with_IGM_Rejection_v-2.0.0": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_accepted",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "track",
+        "action": "track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_track",
+        "action": "on_track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_order_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "issue",
+        "action": "issue_open",
+        "unsolicited": false,
+        "validatorSha256": "021c5c2daed89c44f3b8255d2070bd4e4bbf169ddb229db281cdc0fbd49ae396"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_processing",
+        "unsolicited": false,
+        "validatorSha256": "727627fc7bb5c6152aae694a82565ceecfb59e48fa4850a1d06e4e4bca9cd39c"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolution",
+        "unsolicited": true,
+        "validatorSha256": "130068348fb5686c5a6a3d531568d305096ad0ba6ca7bb606f1434134c86f178"
+      },
+      {
+        "api": "issue",
+        "action": "issue_resolution_reject",
+        "unsolicited": false,
+        "validatorSha256": "244a777c146379a81678e74d82afae7f0f884167e191ace267614d0ff41cc6e1"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_processing_1",
+        "unsolicited": false,
+        "validatorSha256": "0d7ab4d6fcba491411395a6ff768a53e2ef7d11021248968340c5ce6a711cc82"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolution_1",
+        "unsolicited": true,
+        "validatorSha256": "7e5159acb4b69ca5046ce39123319a27f8f31da97cf86dea3f7e88f331995f26"
+      },
+      {
+        "api": "issue",
+        "action": "issue_escalate",
+        "unsolicited": false,
+        "validatorSha256": "337603f4b81de0785996b2e6ffb4c224b55e5085c973087fc3d3546e06e66e68"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_processing_2",
+        "unsolicited": false,
+        "validatorSha256": "b382358880f1ea01599b4784f65392ff82ddbca1ddf4222ad398e6d87279385d"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolution_2",
+        "unsolicited": true,
+        "validatorSha256": "0c39b5adda2991e9df6dead0397e10eac48f6d0d636ecf953207b07b3ebc8533"
+      },
+      {
+        "api": "issue",
+        "action": "issue_resolution_accept",
+        "unsolicited": false,
+        "validatorSha256": "f10d7d4e23d03a111c0b372d3085e50b689d86a3d04ea921bf8e3e736692df04"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolved",
+        "unsolicited": false,
+        "validatorSha256": "27cb888b3ec6b93bb8364472e6eb85122c04d862ca42ebcd4e8ac19b04863fa7"
+      },
+      {
+        "api": "issue",
+        "action": "issue_close",
+        "unsolicited": false,
+        "validatorSha256": "f05946bcb728f1f48247214668827d602ecfae313d37f6309a13b094e60a6f6b"
+      },
+      {
+        "api": "on_update",
+        "action": "on_update_igm_return",
+        "unsolicited": true,
+        "validatorSha256": "88b13f81a588c403886f2610cfbd4530496b17f66af51be42264d37e1c804e3e"
+      }
+    ],
+    "Order_to_confirm_to_fulfillment__Prepaid_with_IGM_v-2.0.0": [
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_accepted",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "track",
+        "action": "track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_track",
+        "action": "on_track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_order_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "issue",
+        "action": "issue_open",
+        "unsolicited": false,
+        "validatorSha256": "021c5c2daed89c44f3b8255d2070bd4e4bbf169ddb229db281cdc0fbd49ae396"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_processing",
+        "unsolicited": false,
+        "validatorSha256": "11f73b8d55e435a0551e5b0207eb738e4cbf955fdc44d59f6e63fe4cea714c3b"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_need_more_info",
+        "unsolicited": true,
+        "validatorSha256": "95d231d6c1cb56e124e7c87456ec77dc641710d55245b3cd740b63a307a1abad"
+      },
+      {
+        "api": "issue",
+        "action": "issue_info_provided",
+        "unsolicited": false,
+        "validatorSha256": "14d33ff259ccf996204e08f6d12769dd3b9af8b6c2aabcb9b11f75aa76f27eb4"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_provided",
+        "unsolicited": false,
+        "validatorSha256": "6eb9504440487c0d0d38a04ef2aa862f11cf8cd204873c4d01ec01a81c7d0358"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolution",
+        "unsolicited": true,
+        "validatorSha256": "137126c5b6eac1c73e0cb7a66babbefda45f6442721d7c6c6838a5086d2e0d8e"
+      },
+      {
+        "api": "issue",
+        "action": "issue_resolution_accept",
+        "unsolicited": false,
+        "validatorSha256": "1266bf553f6d3a78c444c43d2b40e74f3ad5bb619bb8aa419b941bb938b2c133"
+      },
+      {
+        "api": "on_issue",
+        "action": "on_issue_resolved",
+        "unsolicited": false,
+        "validatorSha256": "d651620bd86c685770a4a6d4e03c97752e88588cbb8df4cce70b89b4a6b1469e"
+      },
+      {
+        "api": "issue",
+        "action": "issue_close",
+        "unsolicited": false,
+        "validatorSha256": "c7c31a4536ca83c7722107beedbfbe8edea4b796f59086cc7d096fd9b7e8acae"
+      },
+      {
+        "api": "on_update",
+        "action": "on_update_igm_replacement",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Out_of_Stock_Error_code_": [
+      {
+        "api": "select",
+        "action": "select0",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select_out_of_stock",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "select",
+        "action": "select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_select",
+        "action": "on_select",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "init",
+        "action": "init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_init",
+        "action": "on_init",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "confirm",
+        "action": "confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_confirm",
+        "action": "on_confirm",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_accepted",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_packed",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_agent_assigned",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_picked",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "track",
+        "action": "track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_track",
+        "action": "on_track",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_out_for_delivery",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_status",
+        "action": "on_status_order_delivered",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Search_and_Custom_Menu__Full_Catalog_City_": [
+      {
+        "api": "search",
+        "action": "search_1",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_search",
+        "action": "on_search1",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ],
+    "Search_and_Custom_Menu__Incremental_Push_": [
+      {
+        "api": "search",
+        "action": "search_inc",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_search",
+        "action": "on_search_inc",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_search",
+        "action": "on_search_inc_close",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "on_search",
+        "action": "on_search_inc_open",
+        "unsolicited": true,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      },
+      {
+        "api": "search",
+        "action": "search_inc1",
+        "unsolicited": false,
+        "validatorSha256": "7f6d308b84e3f89ca1ec6821c6f5a24d84176e033e3e534c3b314a213d287b5e"
+      }
+    ]
+  }
+}

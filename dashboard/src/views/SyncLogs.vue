@@ -18,20 +18,22 @@ const typeOptions = [
   { value: '', label: 'All Types' },
   { value: 'catalog', label: 'Catalog' },
   { value: 'inventory', label: 'Inventory' },
+  { value: 'vendor', label: 'Vendor' },
   { value: 'order', label: 'Order' },
+  { value: 'incremental_push', label: 'Catalog push to buyer apps' },
 ]
 
 const statusOptions = [
   { value: '', label: 'All Status' },
   { value: 'success', label: 'Success' },
   { value: 'failed', label: 'Failed' },
-  { value: 'partial', label: 'Partial' },
+  { value: 'pending', label: 'Running' },
 ]
 
 const statusBadge = {
   success: 'bg-green-100 text-green-700',
   failed:  'bg-red-100 text-red-700',
-  partial: 'bg-orange-100 text-orange-700',
+  pending: 'bg-yellow-100 text-yellow-700',
 }
 
 const totalPages = computed(() => Math.ceil(total.value / perPage))
@@ -66,6 +68,11 @@ async function fetchLogs() {
   loading.value = false
 }
 
+// The sync jobs write error_message and metadata; older rows have details
+function logDetails(log) {
+  return [log.error_message, log.metadata && JSON.stringify(log.metadata, null, 2), log.details].filter(Boolean).join('\n')
+}
+
 function onFilter() { page.value = 1; fetchLogs() }
 
 function toggleExpand(id) {
@@ -79,7 +86,7 @@ function downloadLog(log) {
     status:         log.status,
     records_synced: log.records_synced,
     records_failed: log.records_failed,
-    details:        log.details,
+    details:        logDetails(log),
     started_at:     log.started_at,
     completed_at:   log.completed_at,
   }, null, 2)
@@ -178,7 +185,7 @@ onUnmounted(() => clearInterval(timer))
                 <tr v-if="expanded === log.id" :class="log.status === 'failed' ? 'bg-red-50/60' : 'bg-gray-50/60'">
                   <td colspan="7" class="px-5 py-4">
                     <div class="text-xs text-gray-500 mb-1 font-medium uppercase tracking-wide">Details / Error</div>
-                    <pre v-if="log.details" class="whitespace-pre-wrap break-all rounded-lg bg-gray-900 p-4 text-xs text-green-300 font-mono max-h-64 overflow-y-auto">{{ log.details }}</pre>
+                    <pre v-if="logDetails(log)" class="whitespace-pre-wrap break-all rounded-lg bg-gray-900 p-4 text-xs text-green-300 font-mono max-h-64 overflow-y-auto">{{ logDetails(log) }}</pre>
                     <p v-else class="text-sm text-gray-400 italic">No details recorded</p>
                     <div class="mt-2 flex gap-6 text-xs text-gray-500">
                       <span>Started: {{ formatDate(log.started_at) }}</span>

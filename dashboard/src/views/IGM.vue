@@ -139,6 +139,12 @@ async function loadRawPayload() {
   rawLoading.value = false
 }
 
+async function saveRemarks() {
+  const { error: e } = await put(`/igm/${detail.value.id}`, { remarks: detail.value.remarks || '' })
+  if (e) toast.error(e)
+  else toast.success('Remarks saved')
+}
+
 async function toggleRaw() {
   showRaw.value = !showRaw.value
   if (showRaw.value && !rawPayload.value) await loadRawPayload()
@@ -958,6 +964,15 @@ onMounted(fetchIssues)
                       {{ formatFullDate(detail.parsed.closureFeedback.closedAt) }}
                     </span>
                   </div>
+                </div>
+
+                <!-- Internal notes. The complaint itself is resolved in CottKart. -->
+                <div class="rounded-xl bg-white p-4 ring-1 ring-gray-100">
+                  <label for="igm-remarks" class="text-sm font-semibold text-gray-700">Internal remarks</label>
+                  <p class="text-[11px] text-gray-400 mb-2">Not sent to the buyer. Resolve the complaint in CottKart.</p>
+                  <textarea id="igm-remarks" v-model="detail.remarks" rows="2"
+                    class="w-full rounded-lg border border-gray-200 p-2 text-sm" />
+                  <button @click="saveRemarks" class="mt-2 rounded-lg bg-green-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-700">Save remarks</button>
                 </div>
 
                 <!-- ═══ 6. PROTOCOL LOG ═══════════════════════════════════════ -->

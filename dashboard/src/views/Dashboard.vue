@@ -152,7 +152,7 @@ onMounted(fetchStats)
             <tbody class="divide-y divide-gray-50">
               <tr v-for="order in stats.recent_orders" :key="order.id"
                 class="cursor-pointer hover:bg-gray-50/50"
-                @click="router.push(`/orders/${order.id}`)">
+                @click="router.push(`/orders/${encodeURIComponent(order.ondc_order_id)}`)">
                 <td class="px-5 py-3 font-mono text-xs text-gray-600">{{ order.ondc_order_id || order.id }}</td>
                 <td class="px-5 py-3 font-medium text-gray-900">{{ formatCurrency(order.amount) }}</td>
                 <td class="px-5 py-3">

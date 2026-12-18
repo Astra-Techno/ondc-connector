@@ -26,7 +26,8 @@ function parseIgm2Issue(rawPayload) {
 
   // ── Descriptor ────────────────────────────────────────────────────────────
   const descriptorCode = issue.descriptor?.code || null;
-  const shortDesc      = issue.descriptor?.short_desc || issue.description || null;
+  const shortDesc      = issue.descriptor?.short_desc
+    || (typeof issue.description === 'object' ? issue.description?.short_desc : issue.description) || null; // 1.0 sends { short_desc, … }
   const longDesc       = issue.descriptor?.long_desc || null;
   const images         = Array.isArray(issue.descriptor?.images) ? issue.descriptor.images : [];
 

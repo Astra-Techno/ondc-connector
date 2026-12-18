@@ -1,15 +1,19 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { get } from '@/utils/api'
+import { get, post } from '@/utils/api'
+import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/stores/toast'
+import AppConfig from '@/components/AppConfig.vue'
 import { Copy, RefreshCw, AlertCircle, AlertTriangle, CheckCircle } from 'lucide-vue-next'
 
 const toast = useToast()
+const auth = useAuthStore()
 const loading = ref(true)
 const error = ref(null)
 const tenant = ref(null)
-const showKey = ref(false)
 const regenConfirm = ref(false)
+const regenerating = ref(false)
+const newKey = ref(null)
 
 async function fetchTenant() {
   loading.value = true
@@ -20,6 +24,19 @@ async function fetchTenant() {
   loading.value = false
 }
 
+async function regenerateKey() {
+  regenerating.value = true
+  const { data, error: err } = await post('/tenant/api-key')
+  if (err) toast.error(err)
+  else {
+    auth.useKey(data.api_key)
+    newKey.value = data.api_key
+    tenant.value.api_key_prefix = data.api_key_prefix
+  }
+  regenerating.value = false
+  regenConfirm.value = false
+}
+
 async function copyToClipboard(text, label) {
   try {
     await navigator.clipboard.writeText(text)
@@ -27,11 +44,6 @@ async function copyToClipboard(text, label) {
   } catch {
     toast.error('Copy failed')
   }
-}
-
-function maskedKey(key) {
-  if (!key) return '—'
-  return key.slice(0, 8) + '••••••••••••••••' + key.slice(-4)
 }
 
 const daysUntilExpiry = computed(() => {
@@ -113,14 +125,16 @@ onMounted(fetchTenant)
         <h2 class="font-semibold text-gray-800">API Key</h2>
         <div class="flex items-center gap-3">
           <code class="flex-1 rounded-lg bg-gray-50 px-3 py-2 font-mono text-sm text-gray-700 break-all">
-            {{ showKey ? tenant.api_key : maskedKey(tenant.api_key) }}
+            {{ tenant.api_key_prefix }}••••••••••••••••
           </code>
-          <button @click="showKey = !showKey" class="shrink-0 rounded-lg border border-gray-200 px-3 py-2 text-xs text-gray-600 hover:bg-gray-50">
-            {{ showKey ? 'Hide' : 'Show' }}
-          </button>
-          <button @click="copyToClipboard(tenant.api_key, 'API key')" class="shrink-0 rounded-lg border border-gray-200 p-2 text-gray-600 hover:bg-gray-50">
-            <Copy class="h-4 w-4" />
-          </button>
+        </div>
+        <p class="text-xs text-gray-500">The full key is shown only once, when it is created.</p>
+        <div v-if="newKey" role="status" class="rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800 space-y-2">
+          <p><strong>Your new API key.</strong> Save it now: it is gone when you leave this page. The old key no longer works.</p>
+          <div class="flex items-center gap-2">
+            <code class="flex-1 break-all rounded bg-white px-3 py-2 font-mono text-sm text-gray-800">{{ newKey }}</code>
+            <button @click="copyToClipboard(newKey, 'API key')" aria-label="Copy API key" class="shrink-0 text-green-700 hover:text-green-900"><Copy class="h-4 w-4" /></button>
+          </div>
         </div>
 
         <div class="rounded-lg border border-yellow-200 bg-yellow-50 p-3 text-sm text-yellow-800">
@@ -133,7 +147,7 @@ onMounted(fetchTenant)
         </div>
         <div v-else class="flex items-center gap-3 text-sm">
           <span class="text-gray-600">Are you sure?</span>
-          <button class="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700">Yes, Regenerate</button>
+          <button @click="regenerateKey" :disabled="regenerating" class="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60">Yes, Regenerate</button>
           <button @click="regenConfirm = false" class="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-50">Cancel</button>
         </div>
       </div>
@@ -194,5 +208,7 @@ onMounted(fetchTenant)
         </div>
       </div>
     </template>
+
+    <AppConfig />
   </div>
 </template>

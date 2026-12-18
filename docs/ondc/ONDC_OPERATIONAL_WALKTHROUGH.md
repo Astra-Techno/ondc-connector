@@ -62,7 +62,7 @@
 - Confirm the dialog: "This will simulate a payout for this DEMO settlement"
 - Show the status change: Pending → Processing → Completed
 - Show the DEMO-UTR reference appears
-- **Key point**: "In production, this triggers Cashfree bank transfer. The kill switch (LIVE_PAYOUTS_ENABLED) prevents accidental live payouts"
+- **Key point**: "This button is for the demo only. In production CottKart pays the vendors and reports each payout to us; the connector never moves money"
 
 ### 7. Completed Settlement (2 min)
 
@@ -111,7 +111,7 @@
 ## Expected Reviewer Questions & Answers
 
 ### Q: How do you handle actual payouts?
-**A**: We integrate with Cashfree for bank transfers. A kill switch (LIVE_PAYOUTS_ENABLED) prevents accidental live payouts. Each payout attempt is logged in the audit trail.
+**A**: CottKart pays the vendors. It reports each payout to the connector, which records it and logs it in the audit trail. The connector itself makes no bank transfers.
 
 ### Q: How is the settlement amount calculated?
 **A**: Order Amount - Buyer App Finder Fee (from ONDC payment tags) - Platform Commission (configurable %). We use decimal arithmetic to avoid floating-point errors.
@@ -123,7 +123,7 @@
 **A**: When an IGM complaint results in a refund, the expected settlement is recalculated. The reconciliation entry is updated to "refund_adjusted" with the difference noted.
 
 ### Q: Are you RSF (Reconciliation & Settlement Framework) compliant?
-**A**: Our settlement calculation and reconciliation tracking are operational. Full RSF compliance (ONDC RSF APIs) is pending ONDC RSF spec finalization. Currently, settlements are calculated locally and payouts are via direct bank transfer.
+**A**: Our settlement calculation and reconciliation tracking are operational. Full RSF compliance (ONDC RSF APIs) is pending ONDC RSF spec finalization. Currently, expected settlements are calculated in the connector and CottKart pays the vendors.
 
 ### Q: How do you ensure audit integrity?
 **A**: The settlement_audit_log table is append-only. Each event records the operator, timestamp, previous state, and new state. Demo events are clearly flagged with is_demo=1.
@@ -138,7 +138,7 @@
 | On-network logistics settlement | Pending | Requires LSP integration (Flow A1) |
 | Multi-vendor split settlement | Partial | Single vendor per order works; multi-vendor order splitting TBD |
 | Automated reconciliation from BAP | Manual | Currently operator-driven; BAP settlement reports not yet integrated |
-| Production Cashfree integration | Ready | Code exists; requires LIVE_PAYOUTS_ENABLED=true + Cashfree credentials |
+| Vendor payouts | Done by CottKart | Reported to the connector with the settlement.paid webhook |
 
 ---
 

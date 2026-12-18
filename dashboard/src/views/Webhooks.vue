@@ -108,13 +108,18 @@ onMounted(fetchWebhooks)
         <div class="flex-1 min-w-0">
           <p class="font-medium text-gray-800">{{ wh.event }}</p>
           <p class="truncate text-sm text-gray-500">{{ wh.url }}</p>
-          <p class="text-xs text-gray-400 mt-0.5">Last triggered: {{ formatDate(wh.last_triggered_at) }}</p>
+          <p class="text-xs text-gray-400 mt-0.5">
+            Last sent: {{ formatDate(wh.last_triggered_at) }}
+            <span v-if="wh.last_status" :class="wh.last_status === 'success' ? 'text-green-600' : 'text-red-600'">
+              {{ wh.last_status === 'success' ? 'delivered' : 'not delivered' }} ({{ wh.last_response_code || 'no answer' }})
+            </span>
+          </p>
         </div>
 
         <!-- Status toggle -->
-        <div class="flex items-center gap-1 text-xs" :class="wh.active ? 'text-green-600' : 'text-gray-400'">
-          <div class="h-2 w-2 rounded-full" :class="wh.active ? 'bg-green-500' : 'bg-gray-300'" />
-          {{ wh.active ? 'Active' : 'Inactive' }}
+        <div class="flex items-center gap-1 text-xs" :class="wh.is_active ? 'text-green-600' : 'text-gray-400'">
+          <div class="h-2 w-2 rounded-full" :class="wh.is_active ? 'bg-green-500' : 'bg-gray-300'" />
+          {{ wh.is_active ? 'Active' : 'Inactive' }}
         </div>
 
         <!-- Delete -->
@@ -161,6 +166,7 @@ onMounted(fetchWebhooks)
               <div>
                 <label class="mb-1 block text-sm font-medium text-gray-700">Secret Key <span class="text-gray-400">(optional)</span></label>
                 <input v-model="form.secret" type="password" placeholder="Signing secret" class="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-green-500 focus:ring-2 focus:ring-green-500/20" />
+                <p class="mt-1 text-xs text-gray-500">With a secret, each message carries X-Signature: sha256=HMAC-SHA256(secret, X-Timestamp + "." + body).</p>
               </div>
             </div>
 
