@@ -80,6 +80,7 @@ test('order: hold, release, status, cancel, return', () => {
   assert.deepEqual(r.body.payment, { type: 'ON-ORDER', status: 'PAID', collected_by: 'BAP', transaction_ref: 'TX1', finder_fee_type: 'percent', finder_fee: '3' });
   assert.equal(r.body.quote_total, '930.00');
   assert.deepEqual(answer('B2', { data: { ondc_order_id: 'O-1', state: 'Created' } }), { status: 'on_hold', cottkart_order_id: 'O-1', hold_expires_at: null });
+  assert.equal(answer('B2', { data: { ondc_order_id: 'O-1', state: 'Created', hold_expires_at: '2026-12-23T09:10:08+05:30' } }).hold_expires_at, '2026-12-23T09:10:08+05:30');
   assert.deepEqual(failure('B2', { status: 409, code: 'PRICE_CHANGED' }), { status: 'rejected', reject_reason: 'PRICE_CHANGED' });
 
   const view = (state, fState, extra = {}) => ({ data: { ondc_order_id: 'O-1', state, fulfillment: { state: fState, awb: null, tracking_url: null }, cancellation: null, invoice_url: null, ...extra } });
@@ -96,7 +97,7 @@ test('order: hold, release, status, cancel, return', () => {
   assert.deepEqual(failure('B5', { status: 409, code: 'CANCEL_NOT_ALLOWED', message: 'packed' }), { accepted: false, reason: 'packed' });
 
   const [ret] = requests('B6', { params: { id: 'O-1' }, body: { ondc_return_id: 'R1', items: [{ product_id: '339', variant_id: null, qty: 1, reason_code: '001', images: ['https://i.example/1.jpg'] }] } });
-  assert.deepEqual(ret.body, { reason_code: '001', items: [{ product_id: '339', variant_id: null, qty: 1 }], images: ['https://i.example/1.jpg'] });
+  assert.deepEqual(ret.body, { request_id: 'R1', reason_code: '001', items: [{ product_id: '339', variant_id: null, qty: 1 }], images: ['https://i.example/1.jpg'] });
   assert.equal(answer('B6', { data: { return_ids: [7] } }).return_request_id, 7);
 });
 
@@ -113,9 +114,19 @@ test('complaints and settlements', () => {
   const [s] = requests('B9', { body: { ondc_order_id: 'O-1', bap_amount: 533.5, finder_fee: 16.5, settlement_ref: 'UTR9', settlement_date: 1798000000 } });
   assert.deepEqual(s.body, { ondc_order_id: 'O-1', amount: '533.50', finder_fee: '16.50', utr: 'UTR9', settled_at: '2026-12-23T04:26:40.000Z' });
   assert.deepEqual(answer('B9', { data: { settlement_id: 3 } }, { body: { bap_amount: 533.5 } }), { matched: true, cottkart_amount: 533.5, settlement_id: 3 });
+  const reviewed = d => answer('B9', { data: { settlement_id: 3, settled_amount: '533.50', ...d } }, { body: { bap_amount: 533.5 } });
+  assert.deepEqual(reviewed({ expected_amount: '550.00', matched: false }), { matched: false, cottkart_amount: 550, settlement_id: 3 });
+  assert.deepEqual(reviewed({ expected_amount: '533.50', matched: true }), { matched: true, cottkart_amount: 533.5, settlement_id: 3 });
 });
 
 test('webhooks become ours', () => {
+  const [cut] = toEvents({ event: 'order.items_cancelled', event_id: 'ondc.part_cancel:9:ab', occurred_at: 'x', data: {
+    ondc_order_id: 'O-1', request_id: 'C1', reason_code: '002', cancelled_by: 'buyer', cancelled_at: 'x', items: [{ product_id: '339', variant_id: null, qty: 1 }] } });
+  assert.deepEqual([cut.event, cut.data.ondc_cancel_id, cut.data.reason, cut.data.cancelled_by, cut.data.items], ['order.cancelled', 'C1', '002', 'buyer', [{ product_id: '339', variant_id: null, qty: 1 }]]);
+  const [bySeller] = toEvents({ event: 'order.items_cancelled', event_id: 'e', data: { ondc_order_id: 'O-1', request_id: null, cancelled_by: 'seller', items: [] } });
+  assert.equal(bySeller.data.ondc_cancel_id, undefined);
+  const [failed] = toEvents({ event: 'order.status_changed', event_id: 'e2', data: { ondc_order_id: 'O-1', state: 'In-progress', fulfillment_state: 'Delivery-failed' } });
+  assert.equal(failed.data.status, 'Delivery-failed');
   const env = (event, data) => ({ event, event_id: `ondc.${event}`, occurred_at: '2026-12-23T10:00:00+05:30', version: '2', client: 'cottkart', data });
   const names = list => list.map(e => [e.event, e.event_id]);
 

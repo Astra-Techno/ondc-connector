@@ -102,7 +102,7 @@ const requests = (name, { params = {}, query = {}, body = {} } = {}) => {
       ...(body.items?.length ? { request_id: body.ondc_cancel_id, items: lines(body.items) } : {}),
     } }];
     case 'B6': return [{ method: 'POST', path: '/orders/:id/returns', params: id, body: {
-      reason_code: body.items?.[0]?.reason_code, items: lines(body.items), images: (body.items || []).flatMap(i => i.images || []),
+      request_id: body.ondc_return_id ?? undefined, reason_code: body.items?.[0]?.reason_code, items: lines(body.items), images: (body.items || []).flatMap(i => i.images || []),
     } }];
     case 'B7': return [{ method: 'POST', path: '/complaints', body: {
       ondc_issue_id: body.ondc_issue_id, ondc_order_id: body.ondc_order_id, category: body.category,
@@ -151,7 +151,7 @@ const answer = (name, res, args = {}) => {
         total: num(d.total),
       };
     }
-    case 'B2': return { status: d.state === 'Created' ? 'on_hold' : 'confirmed', cottkart_order_id: d.ondc_order_id || args.body?.ondc_order_id, hold_expires_at: null };
+    case 'B2': return { status: d.state === 'Created' ? 'on_hold' : 'confirmed', cottkart_order_id: d.ondc_order_id || args.body?.ondc_order_id, hold_expires_at: d.hold_expires_at ?? null };
     case 'B2a': return { status: statusOf(d) };
     case 'B3': return {
       status: statusOf(d), invoice_url: d.invoice_url,
@@ -163,8 +163,10 @@ const answer = (name, res, args = {}) => {
     case 'B6': return { return_request_id: d.return_ids?.[0] };
     case 'B7': return { complaint_id: args.body.ondc_issue_id };
     case 'B8': return d;
-    // shortcut: 2.1 does not say what CottKart expected; accepted means matched. Ask CottKart for matched / expected amount.
-    case 'B9': return { matched: true, cottkart_amount: args.body.bap_amount, settlement_id: d.settlement_id };
+    // CottKart before the review fixes (fix/ondc-review) answers only settlement_id: accepted then means matched
+    case 'B9': return d.expected_amount == null
+      ? { matched: true, cottkart_amount: args.body.bap_amount, settlement_id: d.settlement_id }
+      : { matched: d.matched === true, cottkart_amount: num(d.expected_amount), settlement_id: d.settlement_id };
     default: return d;
   }
 };
@@ -200,6 +202,9 @@ const toEvents = ({ event, event_id, occurred_at, data = {} }) => {
       if (data.invoice_url) out.push(one('invoice.ready', { ...order, invoice_url: data.invoice_url }, ':invoice'));
       return out;
     }
+    case 'order.items_cancelled': // part cancel: W6 with items; request_id is the buyer's B5 cancel id, null when the seller cut them
+      return [one('order.cancelled', { ...order, reason: data.reason_code, cancelled_by: data.cancelled_by,
+        ondc_cancel_id: data.request_id ?? undefined, items: (data.items || []).map(i => ({ product_id: i.product_id, variant_id: i.variant_id ?? null, qty: i.qty })) })];
     case 'return.status_changed': {
       const d = { ...order, return_request_id: data.return_id, status: RETURN_STATUS[data.status] || data.status, refund_amount: num(data.refund_amount) };
       const out = [one(event, d)];
