@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { handleSearch, handleConfirm, handleACK } = require('../controllers/ondc.controller');
+const { handleACK } = require('../controllers/ondc.controller');
 
 router.post('/on_search', handleACK('on_search'));
 router.post('/on_init', handleACK('on_init'));

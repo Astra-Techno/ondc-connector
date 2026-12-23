@@ -19,9 +19,9 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    // A wrong admin token is no reason to log out
+    if (error.response?.status === 401 && !error.config?.headers?.['X-Admin-Token']) {
       localStorage.removeItem('ondc_api_key')
-      localStorage.removeItem('ondc_is_admin')
       window.location.href = '/login'
     }
     return Promise.reject(error)
@@ -33,12 +33,12 @@ function unwrap(res) {
   return res?.data?.data !== undefined ? res.data.data : res?.data
 }
 
-export async function get(url, params) {
+export async function get(url, params, config) {
   try {
-    const res = await api.get(url, { params })
+    const res = await api.get(url, { params, ...config })
     return { data: unwrap(res), error: null }
   } catch (err) {
-    return { data: null, error: err.response?.data?.message || err.message }
+    return { data: null, error: err.response?.data?.message || err.response?.data?.error || err.message }
   }
 }
 
@@ -47,16 +47,16 @@ export async function post(url, body) {
     const res = await api.post(url, body)
     return { data: unwrap(res), error: null }
   } catch (err) {
-    return { data: null, error: err.response?.data?.message || err.message }
+    return { data: null, error: err.response?.data?.message || err.response?.data?.error || err.message }
   }
 }
 
-export async function put(url, body) {
+export async function put(url, body, config) {
   try {
-    const res = await api.put(url, body)
+    const res = await api.put(url, body, config)
     return { data: unwrap(res), error: null }
   } catch (err) {
-    return { data: null, error: err.response?.data?.message || err.message }
+    return { data: null, error: err.response?.data?.message || err.response?.data?.error || err.message }
   }
 }
 
@@ -65,7 +65,7 @@ export async function del(url) {
     const res = await api.delete(url)
     return { data: unwrap(res), error: null }
   } catch (err) {
-    return { data: null, error: err.response?.data?.message || err.message }
+    return { data: null, error: err.response?.data?.message || err.response?.data?.error || err.message }
   }
 }
 

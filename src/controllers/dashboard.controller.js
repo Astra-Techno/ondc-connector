@@ -1,5 +1,8 @@
 const { pool } = require('../config/database');
 const { success, error } = require('../utils/response');
+const { sanitizePayload } = require('./order.controller');
+
+const withoutPersonalData = row => ({ ...row, payload: sanitizePayload(row.payload), response: sanitizePayload(row.response) });
 
 const getStats = async (req, res) => {
   try {
@@ -26,18 +29,18 @@ const getStats = async (req, res) => {
              SUM(status = 'delivered')  as delivered,
              SUM(status = 'cancelled')  as cancelled,
              SUM(total_amount)          as revenue
-      FROM ondc_orders WHERE tenant_id = ?
+      FROM ondc_orders WHERE tenant_id = ? AND is_test = 0
     `, [tenant.id]);
 
     const [[lastSync]] = await pool.query(`
       SELECT completed_at FROM sync_logs
-      WHERE tenant_id = ? AND status = 'success'
+      WHERE tenant_id = ? AND status = 'success' AND NOT (sync_type <=> 'incremental_push')
       ORDER BY completed_at DESC LIMIT 1
     `, [tenant.id]);
 
     const [recentOrders] = await pool.query(`
       SELECT id, ondc_order_id, total_amount as amount, status, created_at
-      FROM ondc_orders WHERE tenant_id = ?
+      FROM ondc_orders WHERE tenant_id = ? AND is_test = 0
       ORDER BY created_at DESC LIMIT 5
     `, [tenant.id]);
 
@@ -155,13 +158,13 @@ const getTransactions = async (req, res) => {
 
     const [transactions] = await pool.query(
       `SELECT id, action, direction, transaction_id, message_id, bap_id, status,
-              request_payload as payload, response_payload as response, error_message, created_at
+              request_payload as payload, response_payload as response, created_at
        FROM ondc_transactions ${where}
        ORDER BY created_at DESC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
 
-    return success(res, { transactions, total, page: parseInt(page) });
+    return success(res, { transactions: transactions.map(withoutPersonalData), total, page: parseInt(page) });
   } catch (err) {
     return error(res, err.message);
   }
@@ -203,7 +206,7 @@ const getIgmFlow = async (req, res) => {
        ORDER BY created_at ASC, id ASC`,
       [req.tenant.id, transaction_id, IGM_ACTIONS]
     );
-    return success(res, { steps, transaction_id });
+    return success(res, { steps: steps.map(withoutPersonalData), transaction_id });
   } catch (err) {
     return error(res, err.message);
   }

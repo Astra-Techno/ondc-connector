@@ -2,7 +2,7 @@
 // Flow A1: retail /confirm → /search gateway → on_search → /init LSP → on_init → /confirm LSP
 // Callbacks (on_search, on_init, on_confirm, on_status) are handled in logistics.controller.js
 
-const axios  = require('axios');
+const { postOutside } = require('../../utils/postOutside');
 const { v4: uuidv4 } = require('uuid');
 const logger = require('../../utils/logger');
 const { createAuthHeader } = require('../../utils/crypto');
@@ -49,7 +49,7 @@ const postWithAuth = async (url, payload, tenant) => {
   } catch (e) {
     logger.warn('Logistics auth header failed:', e.message);
   }
-  const resp = await axios.post(url, payload, { headers, timeout: 30000 });
+  const resp = await postOutside(url, payload, { headers, timeout: 30000 });
   return resp.data;
 };
 

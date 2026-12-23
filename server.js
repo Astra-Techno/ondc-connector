@@ -8,6 +8,12 @@ const logger          = require('./src/utils/logger');
 const { ondcTrace, subscribeLog } = require('./src/utils/logger');
 const { buildAckBody } = require('./src/utils/response');
 const { connectDB } = require('./src/config/database');
+const { runMigrations } = require('./src/config/migrations');
+const { loadAppConfig } = require('./src/config/appConfig');
+const { backfillCityCodes } = require('./src/services/cottkart/catalogStore');
+const { verifyOndcSignature } = require('./src/middleware/ondcSignature');
+const { guardOndcRequest } = require('./src/middleware/ondcGuard');
+const { requireAdmin } = require('./src/middleware/adminToken');
 const { pushTxnLog, isLogPublisherConfigured, testAnalyticsPush, getTokenDiagnostics, getAnalyticsSubscriberId } = require('./src/services/ondc/logPublisher.service');
 const {
   handleSearch,
@@ -24,6 +30,7 @@ const {
   handleIssueStatus,
   handleInfo,
   handleRecon,
+  handleOnRecon,
   triggerSendRecon,
   handleACK,
   triggerMerchantUpdate,
@@ -37,6 +44,10 @@ const {
   triggerClearOutOfStock,
   triggerPushOnSearch,
 } = require('./src/controllers/ondc.controller');
+const { isCertificationContext } = require('./src/services/ondc/workflowPolicy');
+const { saveCatalogRejection } = require('./src/services/ondc/catalogRejection');
+const { findOrder } = require('./src/services/ondc/order.service');
+const { checkHealth } = require('./src/services/health');
 const {
   LOGISTICS_DOMAIN,
   handleLogisticsOnSearch,
@@ -60,9 +71,21 @@ const limiter = rateLimit({ windowMs: 60 * 1000, max: 300, message: { error: 'To
 app.use(helmet());
 app.use(cors());
 app.use(morgan('combined'));
-app.use(express.json({ limit: '10mb' }));
+const ONDC_PATHS = ['/search','/select','/init','/confirm','/status','/cancel','/track','/support','/rating','/issue','/issue_status','/update'];
+const ONDC_CALLBACK_PATHS = ['/on_search','/on_select','/on_init','/on_confirm','/on_status','/on_cancel','/on_track','/on_update','/on_support','/on_rating','/on_issue','/on_issue_status','/on_info','/on_recon'];
+const ALL_ONDC_PATHS = [...ONDC_PATHS, '/info', '/recon', '/catalog_rejection', ...ONDC_CALLBACK_PATHS];
+// rawBody: signatures cover the exact bytes received, not the re-serialised JSON
+const jsonBody = limit => express.json({ limit, verify: (req, _res, buf) => { req.rawBody = buf; } });
+// Open to anyone, and every request is stored. Per sender address; the gateway sends all searches from one.
+app.use(ALL_ONDC_PATHS, rateLimit({ windowMs: 60 * 1000, max: 1200, message: { error: 'Too many requests' } }), jsonBody('1mb'));
+app.use(jsonBody('10mb'));
 app.use(express.urlencoded({ extended: true }));
 app.use('/api/', limiter);
+
+// ─── Webhooks from CottKart ───────────────────────────────────────────────────
+const { receiveWebhook } = require('./src/services/cottkart/inbox');
+// High enough for a burst of stock changes
+app.post('/webhooks/cottkart', rateLimit({ windowMs: 60 * 1000, max: 3000, message: { error: 'Too many requests' } }), receiveWebhook);
 
 // ─── Static files (site verification) ─────────────────────────────────────────
 const path = require('path');
@@ -72,19 +95,24 @@ app.use(express.static(path.join(__dirname, 'public')));
 const GIT_COMMIT = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { cwd: __dirname }).toString().trim(); } catch { return 'unknown'; }
 })();
-app.get('/health', (req, res) => res.json({
-  status:        'ok',
-  service:       'ONDC Connector',
-  version:       '1.0.0',
-  commit:        GIT_COMMIT,
-  subscriber_id: process.env.ONDC_SUBSCRIBER_ID,
-  env:           process.env.ONDC_ENV,
-  observability: isLogPublisherConfigured() ? 'enabled' : 'disabled — set ONDC_ANALYTICS_TOKEN',
-  timestamp:     new Date().toISOString(),
-}));
+app.get('/health', async (req, res) => {
+  const health = await checkHealth();
+  const up = health.database === 'ok';
+  res.status(up ? 200 : 503).json({
+    status:        up ? 'ok' : 'down',
+    service:       'ONDC Connector',
+    version:       '1.0.0',
+    commit:        GIT_COMMIT,
+    subscriber_id: process.env.ONDC_SUBSCRIBER_ID,
+    env:           process.env.ONDC_ENV,
+    observability: isLogPublisherConfigured() ? 'enabled' : 'disabled — set ONDC_ANALYTICS_TOKEN',
+    timestamp:     new Date().toISOString(),
+    ...health,
+  });
+});
 
 // Verify analytics token actually works (Pramaan sync-response tests depend on this)
-app.get('/health/analytics', async (req, res) => {
+app.get('/health/analytics', requireAdmin, async (req, res) => {
   if (!isLogPublisherConfigured()) {
     return res.status(503).json({ ok: false, error: 'ONDC_ANALYTICS_TOKEN not set' });
   }
@@ -113,7 +141,7 @@ app.get('/health/analytics', async (req, res) => {
   });
 });
 
-app.get('/debug/logs', async (req, res) => {
+app.get('/debug/logs', requireAdmin, async (req, res) => {
   try {
     const fs = require('fs');
     const path = require('path');
@@ -136,7 +164,7 @@ app.get('/debug/logs', async (req, res) => {
 });
 
 // Workbench debug log — view or clear
-app.get('/debug/workbench', (req, res) => {
+app.get('/debug/workbench', requireAdmin, (req, res) => {
   try {
     const content = _fs.existsSync(wbLogFile) ? _fs.readFileSync(wbLogFile, 'utf8') : '';
     const lines = content.trim().split('\n').filter(Boolean);
@@ -146,7 +174,7 @@ app.get('/debug/workbench', (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
-app.delete('/debug/workbench', (req, res) => {
+app.delete('/debug/workbench', requireAdmin, (req, res) => {
   try {
     if (_fs.existsSync(wbLogFile)) _fs.writeFileSync(wbLogFile, '');
     return res.json({ cleared: true });
@@ -172,13 +200,17 @@ const handleOnSubscribe = (req, res) => {
       return res.status(500).json({ error: 'encryption key not configured' });
     }
 
-    // ONDC production public key (X25519) — used for Diffie-Hellman shared secret
+    // ONDC's public key (X25519) per registry — used for Diffie-Hellman shared secret
     const ONDC_PUB_KEYS = {
-      prod:    'MCowBQYDK2VuAyEAwASk2D4O3p/tuD8f9sNQAQlwOU2w3DAumcOK9qHCFwI=',
-      preprod: 'MCowBQYDK2VuAyEARa/WcMCzNQp4DWjvTI4DK7vHL6EdaHqN4GjFIu9wxxM=',
+      'prod.registry.ondc.org':    'MCowBQYDK2VuAyEAwASk2D4O3p/tuD8f9sNQAQlwOU2w3DAumcOK9qHCFwI=',
+      'preprod.registry.ondc.org': 'MCowBQYDK2VuAyEARa/WcMCzNQp4DWjvTI4DK7vHL6EdaHqN4GjFIu9wxxM=',
     };
-    const ondcPubKeyB64 = process.env.ONDC_REGISTRY_PUBLIC_KEY ||
-      (process.env.ONDC_REGISTRY_URL?.includes('prod.registry') ? ONDC_PUB_KEYS.prod : ONDC_PUB_KEYS.preprod);
+    const registry = new URL(process.env.ONDC_REGISTRY_URL || 'https://preprod.registry.ondc.org').hostname;
+    const ondcPubKeyB64 = process.env.ONDC_REGISTRY_PUBLIC_KEY || ONDC_PUB_KEYS[registry];
+    if (!ondcPubKeyB64) {
+      subscribeLog.error(`/on_subscribe: no public key known for ${registry}, set ONDC_REGISTRY_PUBLIC_KEY`);
+      return res.status(500).json({ error: 'registry public key not configured' });
+    }
 
     try {
       const nodeCrypto = require('crypto');
@@ -212,7 +244,6 @@ const handleOnSubscribe = (req, res) => {
         decipher.final(),
       ]).toString('utf8').replace(/\0+$/, '');
 
-      subscribeLog.info(`/on_subscribe decrypted answer: ${decrypted}`);
       return res.json({ answer: decrypted });
     } catch (e) {
       subscribeLog.error(`/on_subscribe decrypt failed: ${e.message}`);
@@ -230,7 +261,7 @@ app.post('/on_subscribe', handleOnSubscribe);
 const PRAMAAN_BAP_ID = 'pramaan.ondc.org';
 const ondcLogger = (req, res, next) => {
   const bap_id = req.body?.context?.bap_id || '';
-  if (!bap_id.includes(PRAMAAN_BAP_ID)) return next();
+  if (!bap_id.includes(PRAMAAN_BAP_ID) || !isCertificationContext(req.body.context)) return next();
 
   const start = Date.now();
   const originalJson = res.json.bind(res);
@@ -265,8 +296,6 @@ const ondcLogger = (req, res, next) => {
   next();
 };
 
-const ONDC_PATHS = ['/search','/select','/init','/confirm','/status','/cancel','/track','/support','/rating','/issue','/issue_status','/update'];
-
 // Publish inbound logs for non-sync APIs only (select/init/confirm handled in ack())
 const pushInboundTxnLog = (req, res, next) => {
   const action = req.body?.context?.action;
@@ -277,14 +306,18 @@ const pushInboundTxnLog = (req, res, next) => {
   next();
 };
 
+// Before every logger, so a refused request leaves one warning and no database row
+app.use(ALL_ONDC_PATHS, verifyOndcSignature, guardOndcRequest);
 app.use(ONDC_PATHS, ondcLogger);
 app.use(ONDC_PATHS, pushInboundTxnLog);
 
 // ─── Log inbound ONDC calls to DB (for dashboard Transactions page) ──────────
 const { pool: _dbPool } = require('./src/config/database');
+// The ONDC registry crawler searches all day; its rows were 99% of the table.
+const isRegistryCrawler = ctx => ctx.action === 'search' && /(^|\.)gcr\.ondc\.org$/.test(ctx.bap_id || '');
 const logInboundToDB = async (req, res, next) => {
   const ctx = req.body?.context;
-  if (!ctx?.action || !ctx?.bpp_id) return next();
+  if (!ctx?.action || !ctx?.bpp_id || isRegistryCrawler(ctx)) return next();
   try {
     const [rows] = await _dbPool.query(
       `SELECT t.id FROM tenants t
@@ -298,10 +331,12 @@ const logInboundToDB = async (req, res, next) => {
        VALUES (?, ?, 'inbound', ?, ?, ?, ?, 'success')`,
       [tenantId, ctx.action, ctx.transaction_id, ctx.message_id, ctx.bap_id, JSON.stringify(req.body)]
     );
-  } catch (_) {}
+  } catch (e) {
+    logger.warn(`Inbound /${ctx.action} not logged: ${e.message}`, { txn: ctx.transaction_id });
+  }
   next();
 };
-app.use(ONDC_PATHS, logInboundToDB);
+app.use([...ONDC_PATHS, '/info', '/recon'], logInboundToDB);
 
 // ─── Workbench debug logger — appends all exchanges to a single log file ──
 const _fs   = require('fs');
@@ -330,7 +365,7 @@ app.locals.logWorkbench = logWorkbench;
 
 const logWorkbenchInbound = (req, res, next) => {
   const ctx = req.body?.context;
-  if (!ctx?.action || ctx?.bap_id !== WORKBENCH_BAP_ID) return next();
+  if (!ctx?.action || ctx?.bap_id !== WORKBENCH_BAP_ID || !isCertificationContext(ctx)) return next();
   const url = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
   // Capture response by intercepting res.json
   const originalJson = res.json.bind(res);
@@ -358,7 +393,12 @@ app.post('/info',         handleInfo);
 app.post('/update',       handleUpdate);
 app.post('/recon',        handleRecon);
 
-// Merchant-initiated trigger endpoints (for Flow 3A/3B/3C testing)
+// Merchant-initiated trigger endpoints (for Flow 3A/3B/3C testing). Certification runs only.
+app.use('/trigger', (req, res, next) =>
+  process.env.ENABLE_CERT_TRIGGERS === 'true' ? requireAdmin(req, res, next) : res.status(404).json({ error: 'Route not found' }));
+// They send sample values, so never for a real order
+app.use('/trigger/:name/:order_id', (req, res, next) => findOrder(req.params.order_id)
+  .then(found => (found && !found.row.is_test ? res.status(409).json({ error: 'Live order: CottKart decides' }) : next()), next));
 app.post('/trigger/merchant-update/:order_id',           triggerMerchantUpdate);
 app.post('/trigger/merchant-return-update/:order_id',    triggerMerchantReturnUpdate);
 app.post('/trigger/merchant-cancel/:order_id',           triggerMerchantCancel);
@@ -372,9 +412,15 @@ app.post('/trigger/clear-out-of-stock',                  triggerClearOutOfStock)
 app.post('/trigger/push-on-search',                      triggerPushOnSearch);
 
 // GCR catalog validation feedback
-app.post('/catalog_rejection', (req, res) => {
+app.post('/catalog_rejection', async (req, res) => {
   const context = req.body?.context;
-  logger.warn(`GCR catalog_rejection: ${JSON.stringify(req.body)}`);
+  logger.warn(`GCR catalog_rejection: ${isCertificationContext(context) ? JSON.stringify(req.body) : `from ${context?.bap_id}, ${req.body?.errors?.length ?? 0} errors`}`,
+    { txn: context?.transaction_id });
+  try {
+    if (context && !isCertificationContext(context)) await saveCatalogRejection(req.body);
+  } catch (e) {
+    logger.error(`catalog_rejection not saved: ${e.message}`, { txn: context.transaction_id });
+  }
   res.json(buildAckBody(context, 'ACK'));
 });
 
@@ -411,7 +457,7 @@ app.post('/on_rating',       handleACK('on_rating'));
 app.post('/on_issue',        handleACK('on_issue'));
 app.post('/on_issue_status', handleACK('on_issue_status'));
 app.post('/on_info',         handleACK('on_info'));
-app.post('/on_recon',        handleACK('on_recon'));
+app.post('/on_recon',        handleOnRecon);
 
 // ─── API v1 routes ────────────────────────────────────────────────────────────
 app.use('/api/v1/tenant',      require('./src/routes/tenant.routes'));
@@ -423,97 +469,30 @@ app.use('/api/v1/dashboard',   require('./src/routes/dashboard.routes'));
 app.use('/api/v1/ondc',        require('./src/routes/ondc.routes'));
 app.use('/api/v1/settlements', require('./src/routes/settlement.routes'));
 app.use('/api/v1/igm',         require('./src/routes/igm.routes'));
+app.use('/api/v1/config',      require('./src/routes/config.routes'));
 
 // ─── Error handlers ───────────────────────────────────────────────────────────
 app.use((req, res) => res.status(404).json({ error: 'Route not found' }));
+// An unreadable or oversized body is the sender's mistake, not a server error
+app.use((err, req, res, next) =>
+  err.status >= 400 && err.status < 500 ? res.status(err.status).json({ error: 'Bad request' }) : next(err));
 app.use((err, req, res, next) => {
   logger.error(err.stack);
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// ─── Startup migrations ───────────────────────────────────────────────────────
-const runMigrations = async () => {
-  const { pool } = require('./src/config/database');
-
-  const addColumnIfMissing = async (table, column, definition) => {
-    try {
-      await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
-    } catch (e) {
-      if (!e.message.includes('Duplicate column')) {
-        logger.warn(`${table}.${column} migration:`, e.message);
-      }
-    }
-  };
-
-  // Add std_city_code column if not present (MySQL-compatible — ignore duplicate column error)
-  try {
-    await pool.query(`ALTER TABLE vendors ADD COLUMN std_city_code VARCHAR(20) NULL`);
-  } catch (e) {
-    if (!e.message.includes('Duplicate column')) logger.warn('std_city_code column:', e.message);
-  }
-
-  // Add category column to products if not present
-  try {
-    await pool.query(`ALTER TABLE products ADD COLUMN category VARCHAR(100) DEFAULT NULL AFTER name`);
-  } catch (e) {
-    if (!e.message.includes('Duplicate column')) logger.warn('products.category column:', e.message);
-  }
-
-  // Transaction logging uses these names and values throughout the backend and
-  // dashboard. Older schemas used payload/response plus in/out, which caused
-  // transaction inserts to fail silently.
-  await addColumnIfMissing('ondc_transactions', 'request_payload', 'LONGTEXT NULL');
-  await addColumnIfMissing('ondc_transactions', 'response_payload', 'LONGTEXT NULL');
-  await addColumnIfMissing('ondc_transactions', 'error_message', 'TEXT NULL');
-  try {
-    // Only run direction migration if old enum values still exist
-    const [cols] = await pool.query(
-      "SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ondc_transactions' AND COLUMN_NAME = 'direction'"
-    );
-    if (cols.length && cols[0].COLUMN_TYPE.includes("'in'")) {
-      await pool.query("ALTER TABLE ondc_transactions MODIFY direction ENUM('in','out','inbound','outbound') NOT NULL DEFAULT 'outbound'");
-      await pool.query("UPDATE ondc_transactions SET direction = CASE direction WHEN 'in' THEN 'inbound' WHEN 'out' THEN 'outbound' ELSE direction END");
-      await pool.query("ALTER TABLE ondc_transactions MODIFY direction ENUM('inbound','outbound') NOT NULL DEFAULT 'outbound'");
-      logger.info('ondc_transactions.direction migration completed');
-    }
-  } catch (e) {
-    logger.warn('ondc_transactions.direction migration:', e.message);
-  }
-
-  // IGM: add parsed fields to issue_grievances (additive, safe)
-  await addColumnIfMissing('issue_grievances', 'descriptor_code', "VARCHAR(50) NULL");
-  await addColumnIfMissing('issue_grievances', 'resolved_at', "DATETIME NULL");
-  await addColumnIfMissing('issue_grievances', 'closed_at', "DATETIME NULL");
-  await addColumnIfMissing('issue_grievances', 'item_id', "VARCHAR(200) NULL");
-  await addColumnIfMissing('issue_grievances', 'provider_id', "VARCHAR(200) NULL");
-  await addColumnIfMissing('issue_grievances', 'fulfillment_id', "VARCHAR(200) NULL");
-
-  // Populate std_city_code from pincode for vendors that don't have it set
-  try {
-    await pool.query(`
-      UPDATE vendors SET std_city_code = CASE
-        WHEN pincode LIKE '6%'                              THEN 'std:044'
-        WHEN pincode LIKE '56%' OR pincode LIKE '57%'
-          OR pincode LIKE '58%'                            THEN 'std:080'
-        WHEN pincode LIKE '4%'                             THEN 'std:022'
-        WHEN pincode LIKE '11%'                            THEN 'std:011'
-        WHEN pincode LIKE '70%'                            THEN 'std:033'
-        WHEN pincode LIKE '50%'                            THEN 'std:040'
-        WHEN pincode LIKE '38%'                            THEN 'std:079'
-        ELSE NULL
-      END
-      WHERE std_city_code IS NULL AND pincode IS NOT NULL AND pincode != ''
-    `);
-    logger.info('DB migrations complete');
-  } catch (e) {
-    logger.warn('Migration warning:', e.message);
-  }
-};
-
 // ─── Start ────────────────────────────────────────────────────────────────────
 const start = async () => {
   await connectDB();
-  await runMigrations();
+  try {
+    await runMigrations();
+    await loadAppConfig();
+  } catch (e) {
+    // New code on an old schema would lose orders, so stop; pm2 starts it again.
+    logger.error(`Migrations or app_config failed, not starting: ${e.message}`);
+    process.exit(1);
+  }
+  await backfillCityCodes().catch(e => logger.warn(`City code backfill failed: ${e.message}`));
 
   // Start background scheduler jobs
   try {
@@ -535,15 +514,9 @@ const start = async () => {
       );
     } else {
       logger.info('ONDC Network Observability log publisher: enabled');
-      testAnalyticsPush()
-        .then(r => {
-          if (r.ok) logger.info('Analytics API probe: OK — on_select accepted');
-          else logger.error('Analytics API probe FAILED — Pramaan sync tests will fail until fixed', r);
-        })
-        .catch(e => logger.error('Analytics API probe error:', e.message));
     }
   });
 };
 
-start();
+if (process.env.NODE_ENV !== 'test') start();
 module.exports = app;

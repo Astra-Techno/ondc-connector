@@ -1,26 +1,14 @@
 const { pool } = require('../config/database');
 const { success, error } = require('../utils/response');
-const { processPayoutViaCashfree, generateDailySettlements } = require('../services/settlement.service');
+const { generateDailySettlements, writeAudit } = require('../services/settlement.service');
 const logger = require('../utils/logger');
 
-// ─── Kill switch: live payouts must be explicitly enabled ────────────
-const LIVE_PAYOUTS_ENABLED = process.env.LIVE_PAYOUTS_ENABLED === 'true';
-
 // ─── Helpers ─────────────────────────────────────────────────────────
-const isDemo = (settlement) => settlement?.ondc_order_id?.startsWith('DEMO-');
+// Both ids: the buyer app chooses the order id, so a real order could be called DEMO-...
+const isDemo = (settlement) => settlement?.ondc_order_id?.startsWith('DEMO-') && settlement.settlement_id?.startsWith('DEMO-');
 
-async function auditLog(tenantId, { settlement_id, ondc_order_id, event_type, prev_status, new_status, details, operator, is_demo }) {
-  try {
-    await pool.query(`
-      INSERT INTO settlement_audit_log
-        (tenant_id, settlement_id, ondc_order_id, event_type, prev_status, new_status, details, operator, is_demo)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [tenantId, settlement_id || null, ondc_order_id || null, event_type, prev_status || null, new_status || null,
-        details ? JSON.stringify(details) : null, operator || 'system', is_demo ? 1 : 0]);
-  } catch (e) {
-    logger.warn('auditLog write failed:', e.message);
-  }
-}
+const auditLog = (tenantId, entry) => writeAudit(pool, tenantId, entry)
+  .catch(e => logger.warn(`auditLog write failed: ${e.message}`));
 
 // ─── GET / — list settlements ────────────────────────────────────────
 const getSettlements = async (req, res) => {
@@ -44,7 +32,7 @@ const getSettlements = async (req, res) => {
     const [settlements] = await pool.query(`
       SELECT s.*, v.business_name as vendor_name
       FROM settlements s
-      LEFT JOIN vendors v ON v.id = s.vendor_id
+      LEFT JOIN vendors v ON v.id = s.vendor_id AND v.tenant_id = s.tenant_id
       ${where}
       ORDER BY s.created_at DESC
       LIMIT ? OFFSET ?
@@ -61,16 +49,18 @@ const getSettlementStats = async (req, res) => {
   try {
     const [[stats]] = await pool.query(`
       SELECT
-        SUM(CASE WHEN status = 'pending'    THEN net_amount ELSE 0 END) as pending_amount,
-        SUM(CASE WHEN status = 'processing' THEN net_amount ELSE 0 END) as processing_amount,
-        SUM(CASE WHEN status = 'completed'  THEN net_amount ELSE 0 END) as completed_amount,
-        SUM(CASE WHEN status = 'failed'     THEN net_amount ELSE 0 END) as failed_amount,
-        SUM(net_amount) as total_obligations,
-        SUM(CASE WHEN MONTH(created_at) = MONTH(NOW())
+        COALESCE(SUM(CASE WHEN status = 'pending'    THEN net_amount END), 0.00) as pending_amount,
+        COALESCE(SUM(CASE WHEN status = 'processing' THEN net_amount END), 0.00) as processing_amount,
+        COALESCE(SUM(CASE WHEN status = 'completed'  THEN net_amount END), 0.00) as completed_amount,
+        COALESCE(SUM(CASE WHEN status = 'failed'     THEN net_amount END), 0.00) as failed_amount,
+        COALESCE(SUM(net_amount), 0.00)        as total_obligations,
+        COALESCE(SUM(refund_amount), 0.00)     as refund_amount,
+        COALESCE(SUM(adjustment_amount), 0.00) as adjustment_amount,
+        COALESCE(SUM(CASE WHEN MONTH(created_at) = MONTH(NOW())
                   AND YEAR(created_at)  = YEAR(NOW())
-                  THEN net_amount ELSE 0 END) as this_month,
+                  THEN net_amount END), 0.00) as this_month,
         COUNT(*) as total_count,
-        SUM(CASE WHEN ondc_order_id LIKE 'DEMO-%' THEN 1 ELSE 0 END) as demo_count
+        COUNT(CASE WHEN settlement_id LIKE 'DEMO-%' THEN 1 END) as demo_count
       FROM settlements WHERE tenant_id = ?
     `, [req.tenant.id]);
 
@@ -78,24 +68,13 @@ const getSettlementStats = async (req, res) => {
     let recon_mismatches = 0;
     try {
       const [[r]] = await pool.query(
-        `SELECT COUNT(*) as cnt FROM settlement_reconciliation WHERE tenant_id = ? AND recon_status NOT IN ('matched','pending')`,
+        `SELECT COUNT(*) as cnt FROM settlement_reconciliation WHERE tenant_id = ? AND (recon_status NOT IN ('matched','pending') OR accord = 0)`,
         [req.tenant.id]
       );
       recon_mismatches = r.cnt || 0;
     } catch (_) {}
 
-    return success(res, {
-      pending_amount:    parseFloat(stats.pending_amount)    || 0,
-      processing_amount: parseFloat(stats.processing_amount) || 0,
-      completed_amount:  parseFloat(stats.completed_amount)  || 0,
-      failed_amount:     parseFloat(stats.failed_amount)     || 0,
-      total_obligations: parseFloat(stats.total_obligations) || 0,
-      this_month:        parseFloat(stats.this_month)        || 0,
-      total_count:       stats.total_count                   || 0,
-      demo_count:        stats.demo_count                    || 0,
-      recon_mismatches,
-      live_payouts_enabled: LIVE_PAYOUTS_ENABLED,
-    });
+    return success(res, { ...stats, recon_mismatches }); // amounts are exact decimals as text, "568.10"
   } catch (err) {
     return error(res, err.message);
   }
@@ -106,9 +85,9 @@ const getSettlementById = async (req, res) => {
   try {
     const [rows] = await pool.query(`
       SELECT s.*, v.business_name as vendor_name,
-             v.bank_account, v.bank_ifsc, v.gstin, v.phone as vendor_phone, v.email as vendor_email
+             v.gstin, v.phone as vendor_phone, v.email as vendor_email
       FROM settlements s
-      LEFT JOIN vendors v ON v.id = s.vendor_id
+      LEFT JOIN vendors v ON v.id = s.vendor_id AND v.tenant_id = s.tenant_id
       WHERE s.id = ? AND s.tenant_id = ?
     `, [req.params.id, req.tenant.id]);
 
@@ -130,52 +109,20 @@ const getSettlementById = async (req, res) => {
     let reconciliation = null;
     try {
       const [recon] = await pool.query(
-        `SELECT * FROM settlement_reconciliation WHERE settlement_id = ? AND tenant_id = ? LIMIT 1`,
+        `SELECT * FROM settlement_reconciliation WHERE settlement_id = ? AND tenant_id = ? ORDER BY id DESC LIMIT 1`,
         [settlement.id, req.tenant.id]
       );
       reconciliation = recon[0] || null;
     } catch (_) {}
 
-    return success(res, { ...settlement, audit_history, reconciliation });
-  } catch (err) {
-    return error(res, err.message);
-  }
-};
-
-// ─── POST /:id/process — real payout (blocked for demo + kill switch) ──
-const processSettlement = async (req, res) => {
-  try {
-    const [rows] = await pool.query(
-      `SELECT * FROM settlements WHERE id = ? AND tenant_id = ?`,
-      [req.params.id, req.tenant.id]
+    // Every refund of the order: cancelled parts, returns and complaints (W10)
+    const [refunds] = await pool.query(
+      'SELECT id, amount, utr, reason, created_at FROM ondc_refunds WHERE tenant_id = ? AND ondc_order_id = ? ORDER BY id',
+      [req.tenant.id, settlement.ondc_order_id]
     );
-    if (!rows.length) return error(res, 'Settlement not found', 404);
 
-    const settlement = rows[0];
-
-    // Block demo settlements from real payout
-    if (isDemo(settlement)) {
-      return error(res, 'Cannot process real payout for demo settlement. Use /simulate-payout instead.', 400);
-    }
-
-    // Kill switch
-    if (!LIVE_PAYOUTS_ENABLED) {
-      return error(res, 'Live payouts are disabled (LIVE_PAYOUTS_ENABLED=false). Contact admin.', 403);
-    }
-
-    if (settlement.status !== 'pending') {
-      return error(res, `Settlement already ${settlement.status}`, 400);
-    }
-
-    const result = await processPayoutViaCashfree(settlement);
-    await auditLog(req.tenant.id, {
-      settlement_id: settlement.id, ondc_order_id: settlement.ondc_order_id,
-      event_type: 'payout_initiated', prev_status: 'pending', new_status: 'processing',
-      details: { method: 'cashfree' }, operator: req.tenant.name || 'admin',
-    });
-    return success(res, result, 'Payout initiated');
+    return success(res, { ...settlement, audit_history, reconciliation, refunds });
   } catch (err) {
-    logger.error('processSettlement failed:', err.message);
     return error(res, err.message);
   }
 };
@@ -288,6 +235,9 @@ const simulateRetry = async (req, res) => {
   }
 };
 
+// A leading quote keeps a spreadsheet from running it as a formula
+const csvText = value => `"${String(value ?? '').replace(/^(?=[=+\-@\t\r])/, "'").replace(/"/g, '""')}"`;
+
 // ─── GET /report — CSV export ────────────────────────────────────────
 const generateSettlementReport = async (req, res) => {
   try {
@@ -299,26 +249,28 @@ const generateSettlementReport = async (req, res) => {
 
     const [rows] = await pool.query(`
       SELECT s.id, s.ondc_order_id, v.business_name as vendor_name,
-             s.amount, s.commission, s.net_amount,
+             s.amount, s.commission, s.net_amount, s.refund_amount, s.adjustment_amount,
              s.status, s.utr_number, s.created_at, s.settlement_date
       FROM settlements s
-      LEFT JOIN vendors v ON v.id = s.vendor_id
+      LEFT JOIN vendors v ON v.id = s.vendor_id AND v.tenant_id = s.tenant_id
       ${where}
       ORDER BY s.created_at DESC
     `, params);
 
     const csv = [
-      'Settlement ID,Order ID,Vendor,Amount,Commission,Net Amount,Status,UTR,Date',
+      'Settlement ID,Order ID,Vendor,Amount,Commission,Net Amount,Status,UTR,Date,Refunded,Adjustment',
       ...rows.map(r => [
         r.id,
-        r.ondc_order_id        || '',
-        `"${r.vendor_name     || ''}"`,
+        csvText(r.ondc_order_id),
+        csvText(r.vendor_name),
         r.amount,
         r.commission,
         r.net_amount,
         r.status,
-        r.utr_number           || '',
+        csvText(r.utr_number),
         r.settlement_date || new Date(r.created_at).toLocaleDateString('en-IN'),
+        r.refund_amount,
+        r.adjustment_amount,
       ].join(',')),
     ].join('\n');
 
@@ -333,8 +285,8 @@ const generateSettlementReport = async (req, res) => {
 // ─── POST /generate-daily ────────────────────────────────────────────
 const triggerDailySettlements = async (req, res) => {
   try {
-    await generateDailySettlements();
-    return success(res, null, 'Daily settlement generation triggered');
+    const created = await generateDailySettlements(req.tenant.id);
+    return success(res, { created }, 'Daily settlements generated');
   } catch (err) {
     return error(res, err.message);
   }
@@ -351,7 +303,7 @@ const getReconciliation = async (req, res) => {
     const [rows] = await pool.query(`
       SELECT r.*, v.business_name as vendor_name
       FROM settlement_reconciliation r
-      LEFT JOIN vendors v ON v.id = r.vendor_id
+      LEFT JOIN vendors v ON v.id = r.vendor_id AND v.tenant_id = r.tenant_id
       ${where}
       ORDER BY r.updated_at DESC
     `, params);
@@ -456,10 +408,10 @@ const seedDemoSettlements = async (req, res) => {
     ];
 
     // Clean existing demo data
-    await pool.query(`DELETE FROM settlements WHERE ondc_order_id LIKE 'DEMO-%' AND tenant_id = ?`, [req.tenant.id]);
+    await pool.query(`DELETE FROM settlements WHERE settlement_id LIKE 'DEMO-%' AND tenant_id = ?`, [req.tenant.id]);
     try {
-      await pool.query(`DELETE FROM settlement_reconciliation WHERE ondc_order_id LIKE 'DEMO-%' AND tenant_id = ?`, [req.tenant.id]);
-      await pool.query(`DELETE FROM settlement_audit_log WHERE ondc_order_id LIKE 'DEMO-%' AND tenant_id = ?`, [req.tenant.id]);
+      await pool.query(`DELETE FROM settlement_reconciliation WHERE is_demo = 1 AND tenant_id = ?`, [req.tenant.id]);
+      await pool.query(`DELETE FROM settlement_audit_log WHERE is_demo = 1 AND tenant_id = ?`, [req.tenant.id]);
     } catch (_) {}
 
     for (const s of DEMO_SETTLEMENTS) {
@@ -535,12 +487,12 @@ const seedDemoSettlements = async (req, res) => {
 const cleanDemoSettlements = async (req, res) => {
   try {
     const [result] = await pool.query(
-      `DELETE FROM settlements WHERE ondc_order_id LIKE 'DEMO-%' AND tenant_id = ?`,
+      `DELETE FROM settlements WHERE settlement_id LIKE 'DEMO-%' AND tenant_id = ?`,
       [req.tenant.id]
     );
     try {
-      await pool.query(`DELETE FROM settlement_reconciliation WHERE ondc_order_id LIKE 'DEMO-%' AND tenant_id = ?`, [req.tenant.id]);
-      await pool.query(`DELETE FROM settlement_audit_log WHERE ondc_order_id LIKE 'DEMO-%' AND tenant_id = ?`, [req.tenant.id]);
+      await pool.query(`DELETE FROM settlement_reconciliation WHERE is_demo = 1 AND tenant_id = ?`, [req.tenant.id]);
+      await pool.query(`DELETE FROM settlement_audit_log WHERE is_demo = 1 AND tenant_id = ?`, [req.tenant.id]);
     } catch (_) {}
     return success(res, { removed: result.affectedRows }, 'Demo settlements cleaned');
   } catch (err) {
@@ -551,7 +503,6 @@ const cleanDemoSettlements = async (req, res) => {
 module.exports = {
   getSettlements,
   getSettlementById,
-  processSettlement,
   simulatePayout,
   simulateFailure,
   simulateRetry,

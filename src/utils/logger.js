@@ -2,7 +2,15 @@ const winston = require('winston');
 require('winston-daily-rotate-file');
 const path = require('path');
 
+// Winston drops plain values given after the message: logger.error('Sync failed:', err.message)
+const keepExtraText = winston.format(info => {
+  const extra = (info[Symbol.for('splat')] || []).filter(v => v !== null && typeof v !== 'object');
+  if (extra.length) info.message = `${info.message} ${extra.join(' ')}`;
+  return info;
+});
+
 const logFormat = winston.format.combine(
+  keepExtraText(),
   winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
   winston.format.errors({ stack: true }),
   winston.format.json()

@@ -1,6 +1,7 @@
 const { pool } = require('../config/database');
 const { success, error } = require('../utils/response');
 const logger = require('../utils/logger');
+const { sanitizePayload } = require('./order.controller');
 const { parseIgm2Issue } = require('../services/ondc/parseIgm2Issue');
 
 const IGM_ACTIONS = ['issue', 'on_issue', 'issue_status', 'on_issue_status', 'on_update', 'on_status'];
@@ -91,7 +92,7 @@ const getIssues = async (req, res) => {
         status: row.status,
         item_id: row.item_id || parsed?.itemId || null,
         provider_id: row.provider_id || parsed?.providerId || null,
-        complainant_name: maskPhone(row.complainant_name || parsed?.complainant?.name || null),
+        complainant_name: row.complainant_name || parsed?.complainant?.name || null,
         complainant_phone: maskPhone(row.complainant_phone || parsed?.complainant?.phone || null),
         complainant_email: maskEmail(row.complainant_email || parsed?.complainant?.email || null),
         workflow: parsed?.workflow || 'Standard',
@@ -234,7 +235,7 @@ const getIssue = async (req, res) => {
     row.complainant_email = maskEmail(row.complainant_email);
 
     // Strip raw_payload from main response (sent via parsed + raw endpoint)
-    const { raw_payload, ...rowWithoutRaw } = row;
+    const { raw_payload, session, ...rowWithoutRaw } = row;
 
     return success(res, {
       ...rowWithoutRaw,
@@ -256,38 +257,27 @@ const getRawPayload = async (req, res) => {
       [req.params.id, req.tenant.id]
     );
     if (!rows.length) return error(res, 'Issue not found', 404);
-    const raw = rows[0].raw_payload;
-    if (!raw) return success(res, null);
-    try {
-      return success(res, typeof raw === 'string' ? JSON.parse(raw) : raw);
-    } catch (_) {
-      return success(res, raw);
-    }
+    return success(res, sanitizePayload(rows[0].raw_payload));
   } catch (err) {
     return error(res, err.message);
   }
 };
 
+// Internal notes only: a complaint is resolved in CottKart, which tells us and the buyer app
 const updateIssue = async (req, res) => {
   try {
-    const { status, resolution, remarks } = req.body;
-    const validStatuses = ['open', 'in_progress', 'resolved', 'closed'];
-
-    if (status && !validStatuses.includes(status)) {
-      return error(res, `Invalid status. Use: ${validStatuses.join(', ')}`, 400);
+    const { remarks, ...other } = req.body || {};
+    if (typeof remarks !== 'string' || Object.keys(other).length) {
+      return error(res, 'Only remarks can be changed here. Resolve the complaint in CottKart.', 400);
     }
 
-    await pool.query(
-      `UPDATE issue_grievances
-       SET status     = COALESCE(?, status),
-           resolution = COALESCE(?, resolution),
-           remarks    = COALESCE(?, remarks),
-           updated_at = NOW()
-       WHERE id = ? AND tenant_id = ?`,
-      [status, resolution, remarks, req.params.id, req.tenant.id]
+    const [saved] = await pool.query(
+      'UPDATE issue_grievances SET remarks = ?, updated_at = NOW() WHERE id = ? AND tenant_id = ?',
+      [remarks, req.params.id, req.tenant.id]
     );
+    if (!saved.affectedRows) return error(res, 'Issue not found', 404);
 
-    return success(res, null, 'Issue updated');
+    return success(res, null, 'Remarks saved');
   } catch (err) {
     logger.error('updateIssue failed:', err.message);
     return error(res, err.message);
@@ -299,7 +289,7 @@ const backfillIssues = async (req, res) => {
   try {
     const [rows] = await pool.query(
       `SELECT id, raw_payload, status FROM issue_grievances
-       WHERE tenant_id = ? AND raw_payload IS NOT NULL`,
+       WHERE tenant_id = ? AND raw_payload IS NOT NULL AND session IS NULL`, // live complaints are always complete
       [req.tenant.id]
     );
 
@@ -327,14 +317,14 @@ const backfillIssues = async (req, res) => {
             resolved_at = COALESCE(?, resolved_at),
             closed_at = COALESCE(?, closed_at),
             status = ?
-           WHERE id = ?`,
+           WHERE id = ? AND tenant_id = ?`,
           [
             parsed.orderId, parsed.descriptorCode, parsed.category,
             parsed.shortDesc, parsed.complainant?.name,
             parsed.complainant?.phone, parsed.complainant?.email,
             parsed.itemId, parsed.providerId, parsed.fulfillmentId,
             parsed.resolvedAt, parsed.closedAt,
-            dbStatus, row.id
+            dbStatus, row.id, req.tenant.id
           ]
         );
         updated++;
@@ -349,19 +339,4 @@ const backfillIssues = async (req, res) => {
   }
 };
 
-// Diagnostic: show table columns and row count
-const diagTable = async (req, res) => {
-  try {
-    const [cols] = await pool.query(`SHOW COLUMNS FROM issue_grievances`);
-    const [[{ cnt }]] = await pool.query(
-      `SELECT COUNT(*) as cnt FROM issue_grievances WHERE tenant_id = ?`, [req.tenant.id]);
-    return success(res, {
-      columns: cols.map(c => ({ field: c.Field, type: c.Type, nullable: c.Null, key: c.Key })),
-      row_count: cnt,
-    });
-  } catch (err) {
-    return error(res, err.message);
-  }
-};
-
-module.exports = { getIssues, getIssue, getRawPayload, updateIssue, backfillIssues, diagTable };
+module.exports = { getIssues, getIssue, getRawPayload, updateIssue, backfillIssues };

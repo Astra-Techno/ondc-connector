@@ -1,7 +1,9 @@
 const { pool } = require('../config/database');
+const { updateOrderStatus: setOrderStatus, findOrder } = require('../services/ondc/order.service');
+const { STATUS } = require('../services/ondc/statusMap');
 const { success, error, ack, nack } = require('../utils/response');
 const logger = require('../utils/logger');
-const fetch = require('node-fetch');
+const { emitTenantEvent } = require('../services/tenantWebhooks');
 
 // ── Helpers: parse JSON columns (MySQL JSON type returns objects, TEXT returns strings) ──
 
@@ -99,8 +101,9 @@ const enrichOrder = (row) => {
   const buyer = parseBuyer(row);
   const address = parseDeliveryAddress(row);
 
+  const { raw_payload, on_confirm, buyer_info, ...shown } = row; // whole messages, with buyer data no screen shows
   return {
-    ...row,
+    ...shown,
     // Parsed fields
     items_parsed: items,
     items_count: items.length,
@@ -204,7 +207,7 @@ const getOrders = async (req, res) => {
       orders = orders.filter(o => o.fulfillment_type === fulfillment_type);
     }
 
-    const revenue = rows.reduce((sum, r) => sum + parseFloat(r.total_amount || 0), 0);
+    const revenue = rows.reduce((sum, r) => sum + (r.is_test ? 0 : parseFloat(r.total_amount || 0)), 0);
 
     return success(res, { orders, total: count, revenue, page: parseInt(page), limit: realLimit });
   } catch (err) {
@@ -320,7 +323,20 @@ const getOrderTimeline = async (req, res) => {
   }
 };
 
-// Sanitize payloads: redact signing keys, bank details, settlement info, auth headers
+// Who the message is about: everything that tells who or exactly where a person is. City and pincode stay.
+const PEOPLE = ['billing', 'end', 'customer', 'person', 'complainant_info', 'actor_details', 'agent'];
+const PERSONAL = ['name', 'gps', 'address', 'door', 'building', 'street', 'locality', 'ward', 'landmark', 'tax_number', 'short_desc', 'long_desc'];
+const maskPeople = (value, ofPerson = false) => {
+  for (const [key, inner] of Object.entries(value)) {
+    if (!inner) continue;
+    if (typeof inner === 'object') maskPeople(inner, ofPerson || PEOPLE.includes(key));
+    else if (key === 'phone') value[key] = '******' + String(inner).slice(-4);
+    else if (/email$/i.test(key)) value[key] = String(inner).replace(/^(.{0,2}).*?(@.*)?$/, '$1***$2');
+    else if (ofPerson && PERSONAL.includes(key)) value[key] = key === 'name' ? String(inner).charAt(0) + '***' : '***';
+  }
+};
+
+// Sanitize payloads: redact signing keys, bank details, settlement info, auth headers and personal data
 const sanitizePayload = (payload) => {
   if (!payload) return null;
   try {
@@ -347,12 +363,7 @@ const sanitizePayload = (payload) => {
       if (payment.params?.transaction_id) payment.params.transaction_id = '***';
     }
 
-    const billing = obj?.message?.order?.billing;
-    if (billing) {
-      if (billing.email) billing.email = billing.email.replace(/^(.{2}).*(@.*)$/, '$1***$2');
-      if (billing.phone) billing.phone = '******' + billing.phone.slice(-4);
-      if (billing.name) billing.name = billing.name.charAt(0) + '***';
-    }
+    if (obj?.message) maskPeople(obj.message);
 
     return obj;
   } catch { return null; }
@@ -391,21 +402,55 @@ const getOrderLogs = async (req, res) => {
   }
 };
 
-// PUT /orders/:order_id/status — update order status
+// GET /orders/:order_id/events — status changes, and whether the buyer app was told about each
+const getOrderEvents = async (req, res) => {
+  try {
+    const order = await findOrder(req.params.order_id, req.tenant.id);
+    if (!order) return error(res, 'Order not found', 404);
+    const [events] = await pool.query(
+      `SELECT id, from_status, to_status, source, detail, created_at, callback, callback_attempts, callback_next_at, callback_error
+       FROM ondc_order_events WHERE ondc_order_id = ? ORDER BY id`, [order.row.ondc_order_id]);
+    // The same rule as retryCallback
+    const answered = Math.max(0, ...events.filter(e => ['sent', 'nacked'].includes(e.callback)).map(e => e.id));
+    return success(res, events.map(e => ({ ...e, can_retry: e.callback === 'failed' && e.id > answered })));
+  } catch (err) {
+    return error(res, err.message);
+  }
+};
+
+// POST /orders/:order_id/events/:event_id/retry — send a failed callback again
+const retryOrderCallback = async (req, res) => {
+  try {
+    const { order_id, event_id } = req.params;
+    if (!await findOrder(order_id, req.tenant.id)) return error(res, 'Order not found', 404);
+    // Loaded here: it needs the payload builders, which load this file
+    const queued = await require('../services/ondc/orderEvents').retryCallback(req.tenant.id, order_id, event_id);
+    if (!queued) return error(res, 'Nothing to retry: this update did not fail, or the buyer app already has a later one', 409);
+    logger.info(`Order ${order_id}: callback of event ${event_id} queued again`);
+    return success(res, null, 'The update will be sent again');
+  } catch (err) {
+    return error(res, err.message);
+  }
+};
+
+// PUT /orders/:order_id/status — only for certification orders: a live order follows CottKart
 const updateOrderStatus = async (req, res) => {
   try {
     const tenant = req.tenant;
-    const { status, tracking_id, tracking_url, remarks } = req.body;
+    const { status, remarks } = req.body;
 
-    const validStatuses = ['confirmed', 'packed', 'shipped', 'delivered', 'cancelled', 'returned'];
+    const validStatuses = Object.keys(STATUS).filter(s => s !== 'created'); // only /confirm makes new orders
     if (!validStatuses.includes(status)) {
       return error(res, `Invalid status. Valid values: ${validStatuses.join(', ')}`, 400);
     }
 
-    await pool.query(
-      'UPDATE ondc_orders SET status = ?, updated_at = NOW() WHERE tenant_id = ? AND ondc_order_id = ?',
-      [status, tenant.id, req.params.order_id]
-    );
+    const order = await findOrder(req.params.order_id, tenant.id);
+    if (!order) return error(res, 'Order not found', 404);
+    if (!order.row.is_test) return error(res, 'This is a live order. Change its status in CottKart; it is updated here by itself.', 409);
+
+    const result = await setOrderStatus(req.params.order_id, status, { source: 'admin', detail: remarks, tenantId: tenant.id });
+    if (!result.found) return error(res, 'Order not found', 404);
+    if (!result.changed) return error(res, `An order that is ${result.from} cannot become ${result.to}`, 409);
 
     logger.info(`Order ${req.params.order_id} updated to ${status}`);
     return success(res, null, 'Order status updated');
@@ -414,160 +459,75 @@ const updateOrderStatus = async (req, res) => {
   }
 };
 
-// Save incoming ONDC order — supports both live and extended DB schemas
-const saveONDCOrder = async (tenantId, orderData, rawPayload) => {
+// Two /confirm at once can lock each other out; MySQL then undoes one of them, which only has to ask again
+const insertOrder = async (sql, params, tries = 3) => {
   try {
-    const order = orderData.message?.order;
-    const context = orderData.context;
+    await pool.query(sql, params);
+  } catch (e) {
+    if (e.code !== 'ER_LOCK_DEADLOCK' || tries === 1) throw e;
+    await insertOrder(sql, params, tries - 1);
+  }
+};
 
-    if (!order) return;
-
-    const providerId = order?.provider?.id;
-    let [vendor] = providerId
-      ? await pool.query(
-          'SELECT * FROM vendors WHERE tenant_id = ? AND (ondc_provider_id = ? OR external_vendor_id = ? OR id = ?) LIMIT 1',
-          [tenantId, String(providerId), String(providerId), providerId]
-        )
-      : [[]];
-    // Fallback: single-vendor tenant
-    if (!vendor.length) {
-      [vendor] = await pool.query(
-        'SELECT * FROM vendors WHERE tenant_id = ? AND status = "active" LIMIT 1',
-        [tenantId]
-      );
-    }
-
-    // Detect schema
-    let hasExtendedSchema = false;
-    try {
-      const [cols] = await pool.query(
-        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ondc_orders' AND COLUMN_NAME = 'ondc_transaction_id'"
-      );
-      hasExtendedSchema = cols.length > 0;
-    } catch {}
-
-    if (hasExtendedSchema) {
-      await pool.query(`
-        INSERT INTO ondc_orders
-          (tenant_id, vendor_id, ondc_order_id, ondc_transaction_id, ondc_message_id,
-           bap_id, bap_uri, status, total_amount, currency,
-           buyer_name, buyer_phone, buyer_email, delivery_address,
-           delivery_city, delivery_pincode, items, fulfillment, payment, quote, raw_payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, 'INR', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE status = 'confirmed', updated_at = NOW()
-      `, [
-        tenantId,
-        vendor.length ? vendor[0].id : null,
-        order.id,
-        context?.transaction_id,
-        context?.message_id,
-        context?.bap_id,
-        context?.bap_uri,
-        order.quote?.price?.value || 0,
-        order.billing?.name,
-        order.billing?.phone,
-        order.billing?.email,
-        JSON.stringify(order.fulfillments?.[0]?.end?.location?.address),
-        order.fulfillments?.[0]?.end?.location?.address?.city,
-        order.fulfillments?.[0]?.end?.location?.address?.area_code,
-        JSON.stringify(order.items),
-        JSON.stringify(order.fulfillments),
-        JSON.stringify(order.payment),
-        JSON.stringify(order.quote),
-        JSON.stringify(rawPayload)
-      ]);
-    } else {
-      const buyerInfo = order.billing ? {
-        name: order.billing.name,
-        phone: order.billing.phone,
-        email: order.billing.email,
-        address: order.fulfillments?.[0]?.end?.location?.address,
-      } : null;
-
-      await pool.query(`
-        INSERT INTO ondc_orders
-          (tenant_id, vendor_id, ondc_order_id, status, total_amount,
-           buyer_info, items, fulfillment, payment, raw_payload)
-        VALUES (?, ?, ?, 'confirmed', ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE status = 'confirmed', updated_at = NOW(),
-          buyer_info = VALUES(buyer_info), items = VALUES(items),
-          fulfillment = VALUES(fulfillment), payment = VALUES(payment),
-          raw_payload = VALUES(raw_payload)
-      `, [
-        tenantId,
-        vendor.length ? vendor[0].id : null,
-        order.id,
-        order.quote?.price?.value || 0,
-        JSON.stringify(buyerInfo),
-        JSON.stringify(order.items),
-        JSON.stringify(order.fulfillments),
-        JSON.stringify(order.payment),
-        JSON.stringify(rawPayload)
-      ]);
-    }
-
-    // Send webhook to tenant
-    await sendWebhook(tenantId, 'order.confirmed', {
-      ondc_order_id: order.id,
-      transaction_id: context?.transaction_id,
-      bap_id: context?.bap_id,
-      status: 'confirmed',
-      items: order.items,
-      buyer: order.billing,
-      delivery_address: order.fulfillments?.[0]?.end?.location?.address,
-      payment: order.payment,
-      quote: order.quote
-    });
-
+// Save a confirmed order. Throws when it can't: an order we didn't store must not be confirmed.
+// The same order again never touches its status, except a certification re-run with a new transaction.
+// live: a new order that CottKart has not accepted yet. An id that exists throws ER_DUP_ENTRY.
+const saveONDCOrder = async (tenantId, payload, { vendorId = null, isTest = false, live = false } = {}) => {
+  const { context, message: { order } } = payload;
+  const buyerInfo = order.billing ? {
+    name: order.billing.name,
+    phone: order.billing.phone,
+    email: order.billing.email,
+    address: order.fulfillments?.[0]?.end?.location?.address,
+  } : null;
+  const row = {
+    tenant_id: tenantId,
+    ondc_order_id: order.id,
+    transaction_id: context.transaction_id,
+    bap_id: context.bap_id,
+    bap_uri: context.bap_uri,
+    vendor_id: vendorId,
+    is_test: isTest ? 1 : 0,
+    status: 'confirmed',
+    total_amount: order.quote?.price?.value || 0,
+    buyer_info: JSON.stringify(buyerInfo),
+    items: JSON.stringify(order.items || []),
+    fulfillment: JSON.stringify(order.fulfillments || []),
+    payment: JSON.stringify(order.payment || null),
+    raw_payload: JSON.stringify(payload),
+  };
+  if (live) {
+    await insertOrder('INSERT INTO ondc_orders SET ?', [{ ...row, status: 'created', confirm_state: 'validating' }]);
     logger.info(`ONDC order saved: ${order.id}`);
-  } catch (err) {
-    logger.error('Save ONDC order failed:', err.message);
+    return;
   }
+  // MySQL assigns left to right, so the columns that compare transaction_id come before it
+  await insertOrder(`
+    INSERT INTO ondc_orders SET ? ON DUPLICATE KEY UPDATE
+      status      = IF(is_test = 1 AND NOT (transaction_id <=> VALUES(transaction_id)), 'confirmed', status),
+      on_confirm  = IF(transaction_id <=> VALUES(transaction_id), on_confirm, NULL),
+      transaction_id = VALUES(transaction_id), bap_id = VALUES(bap_id), bap_uri = VALUES(bap_uri),
+      vendor_id   = VALUES(vendor_id), is_test = VALUES(is_test), total_amount = VALUES(total_amount),
+      buyer_info  = VALUES(buyer_info), items = VALUES(items), fulfillment = VALUES(fulfillment),
+      payment     = VALUES(payment), raw_payload = VALUES(raw_payload), updated_at = NOW()`, [row]);
+  logger.info(`ONDC order saved: ${order.id}`);
+
+  announceOrder(tenantId, payload);
 };
 
-// Send webhook to tenant
-const sendWebhook = async (tenantId, event, data) => {
-  try {
-    const [webhooks] = await pool.query(
-      'SELECT * FROM webhooks WHERE tenant_id = ? AND event = ? AND is_active = 1',
-      [tenantId, event]
-    );
-
-    for (const webhook of webhooks) {
-      try {
-        const payload = {
-          event,
-          timestamp: new Date().toISOString(),
-          order: data
-        };
-
-        const response = await fetch(webhook.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Webhook-Secret': webhook.secret || ''
-          },
-          body: JSON.stringify(payload),
-          timeout: 10000
-        });
-
-        await pool.query(`
-          INSERT INTO webhook_logs (tenant_id, webhook_id, event, payload, response_code, status)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `, [tenantId, webhook.id, event, JSON.stringify(payload), response.status, response.ok ? 'success' : 'failed']);
-
-        logger.info(`Webhook sent to ${webhook.url}: ${response.status}`);
-      } catch (err) {
-        logger.error(`Webhook failed for ${webhook.url}:`, err.message);
-        await pool.query(`
-          INSERT INTO webhook_logs (tenant_id, webhook_id, event, payload, status)
-          VALUES (?, ?, ?, ?, 'failed')
-        `, [tenantId, webhook.id, event, JSON.stringify(data)]);
-      }
-    }
-  } catch (err) {
-    logger.error('Send webhook failed:', err.message);
-  }
+// Not awaited: a slow tenant webhook must not hold up on_confirm. It logs its own errors.
+const announceOrder = (tenantId, { context, message: { order } }) => {
+  emitTenantEvent(tenantId, 'order.confirmed', {
+    ondc_order_id: order.id,
+    transaction_id: context.transaction_id,
+    bap_id: context.bap_id,
+    status: 'confirmed',
+    items: order.items,
+    buyer: order.billing,
+    delivery_address: order.fulfillments?.[0]?.end?.location?.address,
+    payment: order.payment,
+    quote: order.quote,
+  });
 };
 
-module.exports = { getOrders, getOrder, getOrderTimeline, getOrderLogs, updateOrderStatus, saveONDCOrder, sendWebhook };
+module.exports = { getOrders, getOrder, getOrderTimeline, getOrderLogs, getOrderEvents, retryOrderCallback, updateOrderStatus, saveONDCOrder, announceOrder, sanitizePayload };

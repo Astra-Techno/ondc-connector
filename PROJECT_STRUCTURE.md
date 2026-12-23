@@ -37,7 +37,7 @@ ondc-connector/
 │           ├── Products.vue         # Product catalog
 │           ├── Orders.vue           # Order list
 │           ├── OrderDetail.vue      # Order detail
-│           ├── Settlements.vue      # Payouts
+│           ├── Settlements.vue      # Settlement records
 │           ├── IGM.vue              # Issues & Grievances
 │           ├── IGMDemo.vue          # IGM Workflow Logs (live timeline)
 │           ├── Transactions.vue     # ONDC transaction log
@@ -49,7 +49,7 @@ ondc-connector/
 ├── src/                             # Backend
 │   ├── config/
 │   │   ├── database.js              # MySQL pool (mysql2/promise)
-│   │   └── redis.js                 # Redis client
+│   │   └── migrations.js            # Runs database/migrations at start
 │   │
 │   ├── controllers/
 │   │   ├── ondc.controller.js       # ALL ONDC flows (3900+ lines)
@@ -58,7 +58,7 @@ ondc-connector/
 │   │   ├── vendor.controller.js     # Vendor CRUD
 │   │   ├── tenant.controller.js     # Multi-tenant setup
 │   │   ├── dashboard.controller.js  # Stats, transactions, IGM flows
-│   │   ├── settlement.controller.js # Payout processing
+│   │   ├── settlement.controller.js # Settlement records
 │   │   ├── igm.controller.js        # IGM CRUD
 │   │   ├── logistics.controller.js  # LSP relay (14KB)
 │   │   └── webhook.controller.js    # Webhook dispatch
@@ -80,19 +80,21 @@ ondc-connector/
 │   │   │   ├── igm2Workflow.js      # IGM 2.0 state machine
 │   │   │   ├── igmOrderUpdate.js    # IGM refund logic
 │   │   │   └── workflowPolicy.js    # Flow classification
-│   │   ├── cloudkart/
-│   │   │   ├── vendor.service.js    # Fetch vendors from CottKart
-│   │   │   ├── catalog.service.js   # Fetch products/inventory
-│   │   │   └── order.service.js     # Push/fetch orders
-│   │   ├── settlement.service.js    # Cashfree payouts
+│   │   ├── cottkart/
+│   │   │   ├── client.js            # Signed calls to CottKart
+│   │   │   ├── inbox.js, handlers/  # Webhooks from CottKart
+│   │   │   ├── outbox.js            # Calls that must arrive, with retries
+│   │   │   └── catalogStore.js      # Stores vendors, products, stock
+│   │   ├── settlement.service.js    # Expected amounts (CottKart pays the vendors)
 │   │   └── logistics/
 │   │       └── lsp.service.js       # LSP integration (stub)
 │   │
 │   ├── jobs/
 │   │   ├── index.js                 # startAllJobs()
 │   │   ├── catalogSync.job.js       # Every 30 min
+│   │   ├── vendorSync.job.js        # Every 30 min
 │   │   ├── inventorySync.job.js     # Every 15 min
-│   │   └── orderSync.job.js         # Every 5 min
+│   │   └── openOrderSweep.job.js    # Hourly
 │   │
 │   ├── middleware/
 │   │   └── tenant.js                # X-API-Key auth + tenant resolution
@@ -104,7 +106,8 @@ ondc-connector/
 │       └── response.js             # ACK/NACK builders
 │
 ├── database/
-│   └── migration.sql                # Full schema (12 tables)
+│   ├── migrations/                  # Run at start, once each
+│   └── manual/                      # Run by a person, see docs/DEPLOY.md
 │
 └── logs/                            # Daily rotated logs
 ```
@@ -127,14 +130,13 @@ ondc-connector/
     ┌────▼────────────────┐
     │ services/            │
     │ ├─ ondc/             │ ← Quote, callbacks, IGM state machine
-    │ ├─ cloudkart/        │ ← CottKart API integration
+    │ ├─ cottkart/         │ ← CottKart API integration
     │ └─ logistics/        │ ← LSP relay (future)
     └────┬────────────────┘
          │
-    ┌────▼────┐    ┌──────────┐
-    │  MySQL  │    │  Redis   │
-    │ 12 tables│    │ (cache)  │
-    └─────────┘    └──────────┘
+    ┌────▼────┐
+    │  MySQL  │
+    └─────────┘
 
     Dashboard (Vue 3) ← Port 3000
          │
@@ -153,7 +155,7 @@ ondc-connector/
 | **ONDC routes** | Root-level (`/search`, `/confirm`) — no `/api` prefix |
 | **Dashboard routes** | `/api/v1/dashboard/*` — protected by tenant middleware |
 | **In-memory caches** | `confirmedOrderCache`, `issueCache`, `cancelledOrders` in ondc.controller.js |
-| **Background jobs** | node-cron: catalog (30m), inventory (15m), orders (5m), settlements (daily) |
+| **Background jobs** | node-cron: vendors and catalog (30m), inventory (15m), open orders (hourly), settlements (daily) |
 | **Logging** | Winston daily-rotate + workbench.log for ONDC exchanges |
 
 ## Ports
@@ -164,4 +166,3 @@ ondc-connector/
 | Frontend (Vite dev) | 3000 | Proxy `/api` → 4000 |
 | Production | 80/443 | Nginx → PM2 (4000) |
 | MySQL | 3306 | |
-| Redis | 6379 | Optional |

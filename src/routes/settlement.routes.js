@@ -4,7 +4,6 @@ const { resolveTenant } = require('../middleware/tenant');
 const {
   getSettlements,
   getSettlementById,
-  processSettlement,
   simulatePayout,
   simulateFailure,
   simulateRetry,
@@ -41,7 +40,6 @@ router.delete('/demo/clean',   cleanDemoSettlements);
 
 // Individual settlement
 router.get('/:id',             getSettlementById);
-router.post('/:id/process',    processSettlement);
 router.post('/:id/simulate-payout',   simulatePayout);
 router.post('/:id/simulate-failure',  simulateFailure);
 router.post('/:id/simulate-retry',    simulateRetry);

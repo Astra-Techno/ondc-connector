@@ -49,12 +49,13 @@ helmet() → cors() → morgan('combined') → express.json(10mb) → rate-limit
 | Mount | Endpoints |
 |-------|-----------|
 | /api/v1/tenant | POST /register, GET /info |
-| /api/v1/vendors | POST /sync, GET /, GET /:id, PUT /:id |
-| /api/v1/catalog | POST /sync, POST /inventory, GET /products |
+| /api/v1/vendors | GET /, GET /:id, PUT /:id |
+| /api/v1/catalog | POST /inventory, GET /products |
 | /api/v1/orders | GET /, GET /:id, PUT /:id/status |
 | /api/v1/dashboard | GET /stats, GET /sync-logs, GET /transactions |
 | /api/v1/dashboard | GET /igm-flows, GET /igm-flow/:txn_id |
-| /api/v1/settlements | GET /, GET /stats, GET /:id, POST /:id/process |
+| /api/v1/dashboard | GET /cottkart, POST /cottkart/sync |
+| /api/v1/settlements | GET /, GET /stats, GET /:id (records only: CottKart pays the vendors) |
 | /api/v1/igm | GET /, GET /:id |
 | /api/v1/webhooks | GET /, POST /, DELETE /:id |
 
@@ -149,11 +150,12 @@ Network Observability integration:
 - JWT token management
 - Required for Pramaan sync-response validation
 
-### cloudkart/*.service.js
-CottKart API integration:
-- `fetchVendors()` / `fetchVendorById()` — vendor data
-- `fetchProducts()` / `fetchInventory()` — catalog & stock
-- `pushOrder()` / `cancelOrder()` — order lifecycle
+### cottkart/*
+CottKart API integration (docs/COTTKART_ONDC_INTEGRATION_API.md):
+- `client.js` — signed calls to CottKart
+- `inbox.js`, `handlers/` — webhooks from CottKart
+- `outbox.js` — calls that must arrive, with retries
+- `catalogStore.js` — stores vendors, products and stock
 
 ---
 
@@ -179,7 +181,7 @@ CottKart API integration:
 | **sync_logs** | sync_type, status, records_synced, started_at |
 | **ondc_transactions** | action, direction, transaction_id, payload |
 | **issue_grievances** | issue_id, order_id, status, resolution |
-| **settlements** | order_id, seller_payout, status, utr_number |
+| **settlements** | order_id, amounts, status, utr_number (CottKart pays; we only record it) |
 | **webhooks** | url, event, secret, is_active |
 | **webhook_logs** | webhook_id, event, response_code |
 
@@ -226,37 +228,18 @@ export const post = (url, data) => api.post(url, data).then(r => r.data)
 
 | Job | Schedule | Action |
 |-----|----------|--------|
-| Catalog Sync | Every 30 min | Fetch products from CottKart → update DB |
+| Vendor and Catalog Sync | Every 30 min | Fetch vendors and products from CottKart → update DB |
 | Inventory Sync | Every 15 min | Fetch stock levels → update DB |
-| Order Sync | Every 5 min | Poll CottKart for order updates → push on_status |
-| Daily Settlement | 00:00 UTC | Calculate & process pending settlements |
+| Open Order Sweep | Hourly | Ask CottKart about orders that were silent for 2 hours |
+| Daily Settlement | 00:00 | Work out what each delivered order should bring. No money moves |
 
-All started via `startAllJobs()` in `src/jobs/index.js`, called from `server.js` on boot.
+These are the main ones. All are started via `startAllJobs()` in `src/jobs/index.js`, called from `server.js` on boot.
 
 ---
 
 ## 7. Environment Variables
 
-| Variable | Purpose |
-|----------|---------|
-| PORT | Server port (default 4000) |
-| DB_HOST/USER/PASSWORD/NAME | MySQL connection |
-| REDIS_URL | Redis connection |
-| COTTKART_API_URL | CottKart backend URL |
-| COTTKART_API_KEY | CottKart API key |
-| ONDC_SUBSCRIBER_ID | BPP subscriber ID |
-| ONDC_SUBSCRIBER_URL | BPP callback URL |
-| ONDC_SIGNING_PRIVATE_KEY | Ed25519 private key |
-| ONDC_SIGNING_PUBLIC_KEY | Ed25519 public key |
-| ONDC_UNIQUE_KEY_ID | Key pair identifier |
-| ONDC_ENV | preprod / prod |
-| ONDC_REGISTRY_URL | Registry lookup URL |
-| ONDC_GATEWAY_URL | Gateway URL |
-| ANALYTICS_TOKEN | N.O. analytics bearer token |
-| BPP_GST / BPP_PAN | Tax identifiers |
-| BPP_BANK_* | Bank details for settlements |
-| SETTLEMENT_COMMISSION | Platform commission % |
-| CASHFREE_* | Cashfree payout credentials |
+All of them, with their meaning: `.env.production.example`.
 
 ---
 
@@ -268,10 +251,8 @@ All started via `startAllJobs()` in `src/jobs/index.js`, called from `server.js`
 - Process: PM2 (`ondc-connector`)
 - Proxy: Nginx (443 → 4000)
 
-### Deploy Command
-```bash
-cd /var/www/ondc-connector && git pull origin main && pm2 restart ondc-connector
-```
+### Deploy
+See docs/DEPLOY.md.
 
 ### Frontend Build (if dashboard changed)
 ```bash

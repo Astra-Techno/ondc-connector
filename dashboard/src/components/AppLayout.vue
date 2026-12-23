@@ -18,6 +18,7 @@ import {
   CreditCard,
   MessageSquare,
   ArrowLeftRight,
+  Link2,
 } from 'lucide-vue-next'
 
 const auth = useAuthStore()
@@ -33,6 +34,7 @@ const navItems = [
   { to: '/igm',          label: 'IGM',          icon: MessageSquare },
   { to: '/igm-workflow', label: 'IGM Workflow', icon: Shield },
   { to: '/transactions', label: 'Transactions', icon: ArrowLeftRight },
+  { to: '/cottkart',     label: 'CottKart',     icon: Link2 },
   { to: '/sync-logs',    label: 'Sync Logs',    icon: RefreshCw },
   { to: '/webhooks',    label: 'Webhooks',    icon: Webhook },
   { to: '/settings',    label: 'Settings',    icon: Settings },
@@ -99,18 +101,6 @@ function closeSidebar() {
               {{ item.label }}
             </RouterLink>
           </li>
-
-          <li v-if="auth.tenant?.role === 'admin'">
-            <RouterLink
-              to="/admin"
-              @click="closeSidebar"
-              class="flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium text-green-100/80 transition-colors hover:bg-white/10 hover:text-white"
-              active-class="!bg-white/20 !text-white"
-            >
-              <Shield class="h-4 w-4 shrink-0" />
-              Admin
-            </RouterLink>
-          </li>
         </ul>
       </nav>
 
@@ -118,7 +108,6 @@ function closeSidebar() {
       <div class="border-t border-white/10 p-4">
         <div v-if="auth.tenant" class="mb-3 px-1">
           <p class="truncate text-sm font-semibold text-white">{{ auth.tenant.name }}</p>
-          <p class="text-[11px] capitalize text-green-200/60">{{ auth.tenant.role }}</p>
         </div>
         <button
           @click="handleLogout"

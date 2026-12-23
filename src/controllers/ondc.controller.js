@@ -1,7 +1,7 @@
 const { pool } = require('../config/database');
 const { saveONDCOrder } = require('./order.controller');
 const logger = require('../utils/logger');
-const axios  = require('axios');
+const { postOutside } = require('../utils/postOutside');
 const { v4: uuidv4 } = require('uuid');
 const _fs   = require('fs');
 const _path = require('path');
@@ -11,6 +11,8 @@ const {
   getTenantByBppId,
   sendCallback,
   updateOrderStatus,
+  findOrder,
+  saveConfirmation,
   resolveOndcConfig,
   buildCallbackUrl,
 } = require('../services/ondc/order.service');
@@ -20,7 +22,7 @@ const _wbLogFile = _path.join(__dirname, '..', '..', 'logs', 'workbench.log');
 const _WB_BAP = process.env.WORKBENCH_BAP_ID || 'workbench.ondc.tech';
 const _logWbOut = (url, action, payload, resp, error) => {
   try {
-    if (payload?.context?.bap_id !== _WB_BAP) return;
+    if (payload?.context?.bap_id !== _WB_BAP || !isCertificationContext(payload.context)) return;
     let entry = `\n${'='.repeat(80)}\n`;
     entry += `[${new Date().toISOString()}] OUT — ${action}\n`;
     entry += `${'='.repeat(80)}\n`;
@@ -33,7 +35,8 @@ const _logWbOut = (url, action, payload, resp, error) => {
     logger.warn(`Workbench log write failed: ${e.message}`);
   }
 };
-const cottKartOrder = require('../services/cloudkart/order.service');
+const { createLiveHandlers } = require('../services/ondc/liveHandlers');
+const { handleLiveRecon, handleLiveOnRecon } = require('../services/ondc/recon');
 const { ack, nack, buildAckBody } = require('../utils/response');
 const { SELLER, makeError } = require('../utils/ondcErrors');
 const { pushTxnLog } = require('../services/ondc/logPublisher.service');
@@ -61,16 +64,66 @@ const oosInjectedTxns = new Set();
 // In-memory cache: issue_id → { issue, context } (for proactive on_issue_status)
 const issueCache = new Map();
 let lastIssueId = null;
-const { FLOWS, getWorkflowProfile, isMerchantRto, isCertificationContext } = require('../services/ondc/workflowPolicy');
+const { IGM_TIMES, FLOWS, getWorkflowProfile, isMerchantRto, isCertificationContext } = require('../services/ondc/workflowPolicy');
+const { STATUS, toStatus, canMove } = require('../services/ondc/statusMap');
 const { createIgm2Workflow } = require('../services/ondc/igm2Workflow');
 const { affectedItem, buildIgmOrderUpdate } = require('../services/ondc/igmOrderUpdate');
 const { parseIgm2Issue } = require('../services/ondc/parseIgm2Issue');
+const liveIgm = require('../services/ondc/liveIgm');
+const { sendFullCatalog } = require('../services/ondc/liveCatalog');
+const { searchFeeAccepted, feeLimitTags } = require('../services/ondc/liveQuote');
+const { saveSubscription, sendWindow } = require('../services/ondc/incrementalPush');
+const { emitTenantEvent } = require('../services/tenantWebhooks');
+
+// The cached order, rebuilt from the DB after a restart. Throws when the DB is down.
+// With a context, an order that belongs to another buyer app or another tenant counts as not found.
+const loadOrderEntry = async (orderId, context = null) => {
+  if (!orderId) return null;
+  const stored = await findOrder(orderId);
+  const payload = stored?.row.raw_payload;
+  if (!confirmedOrderCache.has(orderId) && payload?.message?.order) {
+    const { row, vendor } = stored;
+    const confirmed = row.on_confirm?.order;
+    confirmedOrderCache.set(orderId, {
+      // Live orders: also the agreed payment terms and tags, and the vendor as the builders expect it
+      order: { ...payload.message.order, ...(confirmed ? { quote: confirmed.quote } : {}),
+        ...(confirmed && !row.is_test ? { payment: confirmed.payment, tags: confirmed.tags } : {}) },
+      context: payload.context,
+      vendor: row.is_test ? vendor : live.liveVendor(vendor),
+      tenantId: row.tenant_id,
+      confirmationMessage: row.on_confirm || undefined,
+      confirmTimestamp: confirmed?.updated_at || null,
+      currentFulfillmentState: STATUS[toStatus(row.status) || 'confirmed'].fulfillment,
+      fromDb: true,
+    });
+  }
+  const entry = confirmedOrderCache.get(orderId);
+  if (!entry || (context && entry.context?.bap_id !== context.bap_id)) return null;
+  if (context && !isCertificationContext(context) && (await resolveTenant(context.bpp_id)).id !== entry.tenantId) return null;
+  // Live orders are moved in the DB by others (CottKart, admin). Certification runs move the cache.
+  if (stored && !isCertificationContext(entry.context)) {
+    entry.currentFulfillmentState = STATUS[toStatus(stored.row.status) || 'confirmed'].fulfillment;
+    // A part cancel changes these
+    if (stored.row.on_confirm) entry.order = { ...entry.order, items: live.currentItems(stored.row), quote: stored.row.on_confirm.order.quote };
+  }
+  entry.cottkartOrderId = stored?.row.cottkart_order_id || null;
+  return entry;
+};
 
 // Map IGM issue_type to DB enum values
 const ISSUE_TYPE_DB_MAP = { item: 'item', fulfillment: 'fulfillment', payment: 'payment' };
 const mapIssueTypeToDb = (t) => ISSUE_TYPE_DB_MAP[(t || '').toLowerCase()] || 'other';
 
+// saved = the answer to INSERT ... ON DUPLICATE KEY UPDATE; 1 row = a new complaint
+const emitIssueRaised = ([saved], tenantId, context, issueId, parsed) => {
+  if (saved.affectedRows !== 1 || isCertificationContext(context)) return;
+  emitTenantEvent(tenantId, 'igm.raised', { issue_id: issueId, ondc_order_id: parsed.orderId, transaction_id: parsed.transactionId,
+    category: parsed.category, sub_category: parsed.subCategory });
+};
+
+// Certification only; live complaints are in services/ondc/liveIgm.js
 const igm2Workflow = createIgm2Workflow({
+  mode: 'cert',
   send: sendCallback,
   log: message => logger.error('IGM 2.0 workflow:', message),
   persist: async (session, status) => {
@@ -79,7 +132,7 @@ const igm2Workflow = createIgm2Workflow({
     const parsed = parseIgm2Issue(rawPayload);
     const rawJson = JSON.stringify(rawPayload);
     try {
-      await pool.query(
+      const saved = await pool.query(
         `INSERT INTO issue_grievances
           (tenant_id, transaction_id, issue_id, order_id, issue_type, category, sub_category,
            description, status, descriptor_code, complainant_name, complainant_phone, complainant_email,
@@ -106,6 +159,7 @@ const igm2Workflow = createIgm2Workflow({
           parsed.itemId, parsed.providerId, parsed.fulfillmentId,
           parsed.resolvedAt, parsed.closedAt, rawJson]
       );
+      emitIssueRaised(saved, session.tenant.id, session.context, session.issue.id, parsed);
     } catch (e) {
       logger.error(`IGM persist FAILED: ${e.message}`, {
         issue_id: session.issue.id, status, sql_code: e.code || null, sql_errno: e.errno || null,
@@ -114,7 +168,7 @@ const igm2Workflow = createIgm2Workflow({
       });
       // Fallback: try without newer columns in case migration hasn't run
       try {
-        await pool.query(
+        const saved = await pool.query(
           `INSERT INTO issue_grievances
             (tenant_id, transaction_id, issue_id, order_id, issue_type, category, sub_category,
              description, status, raw_payload)
@@ -125,6 +179,7 @@ const igm2Workflow = createIgm2Workflow({
             parsed.orderId, mapIssueTypeToDb(parsed.issueType), parsed.category, parsed.subCategory,
             parsed.shortDesc || '', status, rawJson]
         );
+        emitIssueRaised(saved, session.tenant.id, session.context, session.issue.id, parsed);
         logger.info(`IGM persist fallback succeeded for issue ${session.issue.id}`);
       } catch (e2) {
         logger.error(`IGM persist fallback ALSO FAILED: ${e2.message}`, {
@@ -379,27 +434,32 @@ const buildFulfillmentWithLocation = (f, vendor, stateCode, now) => {
 };
 
 // Flow 3A — merchant partial cancel on_update (ONDC spec: Cancel fulfillment + precancel_state)
-const buildPartialCancelUpdatePayload = (order, vendor, confirmTimestamp) => {
+// cancel (live orders): what was really cancelled, { id, lines: [{ item, qty }], reasonId, initiatedBy, state, fulfillmentState, stateSince }.
+// Without it: the certification demo, which cancels the first item.
+const buildPartialCancelUpdatePayload = (order, vendor, confirmTimestamp, cancel = null) => {
   const now = new Date().toISOString();
   const subscriberId = process.env.ONDC_SUBSCRIBER_ID || 'ondc.cottkart.com';
   const allItems = order.items || [];
-  const cancelledItem = allItems[0];
   const remainingItems = allItems.length > 1 ? allItems.slice(1) : allItems;
-  const cancelledQty = cancelledItem?.quantity?.count || 1;
-  const cancelledPrice = parseFloat(
-    order.quote?.breakup?.find(b => b['@ondc/org/item_id'] === cancelledItem?.id)?.item?.price?.value
-    || cancelledItem?.price?.value || '0'
-  );
-  const cancelledLineTotal = (cancelledPrice * cancelledQty).toFixed(2);
+  const lines = (cancel?.lines || [{ item: allItems[0], qty: allItems[0]?.quantity?.count || 1 }]).map(({ item, qty }) => {
+    const price = parseFloat(
+      order.quote?.breakup?.find(b => b['@ondc/org/item_id'] === item?.id)?.item?.price?.value
+      || item?.price?.value || '0'
+    );
+    return { item, qty, left: (item?.quantity?.count || 1) - qty, total: (price * qty).toFixed(2) };
+  });
+  const lineOf = itemId => lines.find(l => l.item?.id === itemId);
 
   // Recalculate quote: zero out cancelled item price/qty but KEEP the breakup entry
   const originalBreakup = order.quote?.breakup || [];
   const updatedBreakup = originalBreakup.map(b => {
-    if (b['@ondc/org/title_type'] === 'item' && b['@ondc/org/item_id'] === cancelledItem?.id) {
-      return { ...b, price: { currency: 'INR', value: '0.00' }, '@ondc/org/item_quantity': { count: 0 } };
+    const line = lineOf(b['@ondc/org/item_id']);
+    if (b['@ondc/org/title_type'] === 'item' && line) {
+      const value = line.left ? (parseFloat(b.price.value) - line.total).toFixed(2) : '0.00';
+      return { ...b, price: { currency: 'INR', value }, '@ondc/org/item_quantity': { count: line.left } };
     }
     // Also zero out the tax entry for the cancelled item
-    if (b['@ondc/org/title_type'] === 'tax' && b['@ondc/org/item_id'] === cancelledItem?.id) {
+    if (b['@ondc/org/title_type'] === 'tax' && line && !line.left) {
       return { ...b, price: { currency: 'INR', value: '0.00' } };
     }
     return { ...b };
@@ -407,48 +467,43 @@ const buildPartialCancelUpdatePayload = (order, vendor, confirmTimestamp) => {
   const updatedTotal = updatedBreakup.reduce((sum, b) => sum + parseFloat(b.price?.value || 0), 0).toFixed(2);
 
   // Cancel fulfillment (type "Cancel", state "Cancelled") — separate from Delivery
-  const cancelFulfillmentId = 'c1';
+  const cancelFulfillmentId = cancel?.id || 'c1';
+  const cancelRequestTag = {
+    code: 'cancel_request',
+    list: [
+      { code: 'reason_id',    value: cancel?.reasonId || '001' },
+      { code: 'initiated_by', value: cancel?.initiatedBy || subscriberId },
+    ],
+  };
   const cancelFulfillment = {
     id:    cancelFulfillmentId,
     type:  'Cancel',
     state: { descriptor: { code: 'Cancelled' } },
     tags: [
-      {
-        code: 'cancel_request',
-        list: [
-          { code: 'reason_id',    value: '001' },
-          { code: 'initiated_by', value: subscriberId },
-        ],
-      },
-      {
+      cancelRequestTag,
+      ...lines.map(l => ({
         code: 'quote_trail',
         list: [
           { code: 'type',     value: 'item' },
-          { code: 'id',       value: cancelledItem?.id || 'P001' },
+          { code: 'id',       value: l.item?.id || 'P001' },
           { code: 'currency', value: 'INR' },
-          { code: 'value',    value: `-${cancelledLineTotal}` },
+          { code: 'value',    value: `-${l.total}` },
         ],
-      },
+      })),
     ],
   };
 
   // Delivery fulfillment keeps its precancel state (Packed) + precancel_state tag
-  const preCancelState = 'Packed';
+  const preCancelState = cancel?.fulfillmentState || 'Packed';
   const deliveryFulfillments = (order.fulfillments || [{ id: 'f1', type: 'Delivery' }]).map(f => ({
     ...buildFulfillmentWithLocation(f, vendor, preCancelState, now),
     tags: [
-      {
-        code: 'cancel_request',
-        list: [
-          { code: 'reason_id',    value: '001' },
-          { code: 'initiated_by', value: subscriberId },
-        ],
-      },
+      cancelRequestTag,
       {
         code: 'precancel_state',
         list: [
           { code: 'fulfillment_state', value: preCancelState },
-          { code: 'updated_at',        value: confirmTimestamp || order.updated_at || now },
+          { code: 'updated_at',        value: cancel?.stateSince || confirmTimestamp || order.updated_at || now },
         ],
       },
     ],
@@ -456,25 +511,26 @@ const buildPartialCancelUpdatePayload = (order, vendor, confirmTimestamp) => {
 
   // Items: cancelled item gets count=0 on delivery + new entry on Cancel fulfillment;
   // remaining items keep their original entries
+  const cancelledLines = lines.filter(l => l.item);
   const itemsPayload = [
-    // Cancelled item with count=0 on original delivery fulfillment
-    ...(cancelledItem ? [{
-      ...cancelledItem,
-      quantity: { count: 0 },
-    }] : []),
+    // Cancelled item with count=0 (or what is left of it) on original delivery fulfillment
+    ...cancelledLines.map(l => ({
+      ...l.item,
+      quantity: { count: l.left },
+    })),
     // Remaining items keep their fulfillment_id
-    ...remainingItems.map(i => ({ ...i })),
+    ...(cancel ? allItems.filter(i => !lineOf(i.id)) : remainingItems).map(i => ({ ...i })),
     // Cancelled item pointing to Cancel fulfillment
-    ...(cancelledItem ? [{
-      id: cancelledItem.id,
-      quantity: { count: cancelledQty },
+    ...cancelledLines.map(l => ({
+      id: l.item.id,
+      quantity: { count: l.qty },
       fulfillment_id: cancelFulfillmentId,
-    }] : []),
+    })),
   ];
 
   return {
     id:       order.id,
-    state:    'In-progress',
+    state:    cancel?.state || 'In-progress',
     provider: order.provider,
     items:    itemsPayload,
     billing:  order.billing,
@@ -508,24 +564,32 @@ const sendPartialCancelOnUpdate = async (context, order, vendor, tenant, confirm
   logger.info('on_update (Cancelled/partial) sent', { order_id: order.id, txn: context?.transaction_id });
 };
 
-// Fetch vendor row from DB by provider id
-const fetchVendorForOrder = async (tenantId, providerId) => {
-  try {
-    // Try matching by provider_id first (ondc_provider_id, external_vendor_id, or numeric id)
-    if (providerId) {
-      const [rows] = await pool.query(
-        `SELECT * FROM vendors WHERE tenant_id = ? AND (ondc_provider_id = ? OR external_vendor_id = ? OR id = ?) LIMIT 1`,
-        [tenantId, String(providerId), String(providerId), providerId]
-      );
-      if (rows[0]) return rows[0];
-    }
-    // Fallback: single-vendor tenant — return the first active vendor
-    const [fallback] = await pool.query(
-      `SELECT * FROM vendors WHERE tenant_id = ? AND status = 'active' LIMIT 1`,
-      [tenantId]
-    );
-    return fallback[0] || null;
-  } catch (_) { return null; }
+// The vendor behind an ONDC provider id, matched exactly as buildCatalog publishes it.
+// anyActive (certification only): fall back to the first active vendor.
+const fetchVendorForOrder = async (tenantId, providerId, anyActive = false) => {
+  const [rows] = await pool.query(
+    `SELECT * FROM vendors WHERE tenant_id = ?
+     AND (external_vendor_id = ? OR (external_vendor_id IS NULL AND CAST(id AS CHAR) = ?)) LIMIT 1`,
+    [tenantId, String(providerId ?? ''), String(providerId ?? '')]
+  );
+  if (rows[0] || !anyActive) return rows[0] || null;
+  const [fallback] = await pool.query(
+    `SELECT * FROM vendors WHERE tenant_id = ? AND status = 'active' AND external_updated_at IS NULL LIMIT 1`,
+    [tenantId]
+  );
+  return fallback[0] || null;
+};
+
+// Vendor and quote for /select, /init and /confirm, or { error } to send back.
+// Live: CottKart's quote (liveQuote.js).
+// Certification keeps the approved behaviour: fallback vendor, items not checked.
+const quoteForOrder = async (context, tenantId, order, { requireStock = false } = {}) => {
+  const items = order.items || [];
+  if (isCertificationContext(context)) {
+    const vendor = await fetchVendorForOrder(tenantId, order.provider?.id, true);
+    return { vendor, ...(await buildQuote(items, tenantId)) };
+  }
+  return live.quoteLiveOrder(context, tenantId, order, requireStock ? 'init' : 'select');
 };
 
 // ONDC uses location_id for items selected from the catalog.  Some legacy
@@ -548,7 +612,7 @@ const normalizeOrderItems = (items, provider) => {
 const getActiveTenants = async () => {
   const [rows] = await pool.query(`
     SELECT t.*, oc.subscriber_id, oc.subscriber_url,
-           oc.signing_private_key, oc.unique_key_id
+           oc.signing_private_key, oc.unique_key_id, oc.finder_fee_max
     FROM tenants t
     JOIN tenant_ondc_config oc ON oc.tenant_id = t.id
     WHERE t.status = 'active' AND oc.is_active = 1
@@ -559,7 +623,7 @@ const getActiveTenants = async () => {
   return rows.filter(r => seen.has(r.id) ? false : seen.add(r.id));
 };
 
-// Build ONDC catalog from DB for a tenant
+// The certification catalog, kept as approved. Live buyers get services/ondc/liveCatalog.js.
 // contextCity: specific city code (e.g. "std:044"), null = no filter, "*" = all cities (treated as no filter)
 const buildCatalog = async (tenantId, ondcConfig, contextCity) => {
   try {
@@ -567,8 +631,9 @@ const buildCatalog = async (tenantId, ondcConfig, contextCity) => {
     const cityFilter = (contextCity && contextCity !== '*') ? contextCity : null;
     // Filter vendors strictly by city — prevents GCR catalog_rejection for area_code/city mismatch.
     // Vendors with NULL std_city_code are excluded from city-specific searches (they have no registered city).
+    // external_updated_at is set on vendors synced from CottKart: real shops never appear in certification runs.
     const [vendors] = await pool.query(
-      `SELECT * FROM vendors WHERE tenant_id = ? AND status = 'active'
+      `SELECT * FROM vendors WHERE tenant_id = ? AND status = 'active' AND external_updated_at IS NULL
        AND (? IS NULL OR std_city_code = ?)`,
       [tenantId, cityFilter, cityFilter]
     );
@@ -663,7 +728,7 @@ const buildCatalog = async (tenantId, ondcConfig, contextCity) => {
         ],
       };});
 
-      // Add a test item with price > maximum_value (needed for Catalog Rejection flow)
+      // A test item with price > maximum_value (needed for Catalog Rejection flow)
       if (items.length > 0) {
         const refItem = items[0];
         items.push({
@@ -880,7 +945,7 @@ const sendOnSearch = async (context, catalog, ondcConfig) => {
     }
 
     logger.info(`Sending on_search → ${callbackUrl}`);
-    const response = await axios.post(callbackUrl, payload, { headers, timeout: 10000 });
+    const response = await postOutside(callbackUrl, payload, { headers, timeout: 10000 });
     logger.info(`on_search sent to ${callbackUrl}: ${response.status}`);
     _logWbOut(callbackUrl, 'on_search', payload, response.data, null);
     pushTxnLog('on_search', payload).catch(() => {});
@@ -894,10 +959,43 @@ const sendOnSearch = async (context, catalog, ondcConfig) => {
 
 // ─── handlers ────────────────────────────────────────────────────────────────
 
+// A buyer app that gets our ACK counts on its subscription, so that is saved first
+const searchLive = async (req, res) => {
+  const { context, message } = req.body;
+  if (!context?.bap_id || !context.bap_uri || !context.transaction_id) return nack(res, context, makeError(SELLER.INVALID_REQUEST));
+  const inc = message?.intent?.tags?.find(t => t.code === 'catalog_inc');
+  let tenants = [];
+  try {
+    // Only stores switched on for ONDC (tenants.ondc_live) show their catalog to live buyer apps
+    if (!context.domain || context.domain === 'ONDC:RET10') tenants = (await getActiveTenants()).filter(t => t.ondc_live);
+    const payment = message?.intent?.payment;
+    const willing = tenants.filter(tenant => searchFeeAccepted(payment, tenant));
+    if (tenants.length && !willing.length) {
+      logger.warn('Live /search refused: finder fee too high', { txn: context.transaction_id, bap_id: context.bap_id });
+      return nack(res, context, { ...makeError(SELLER.FINDER_FEE_NOT_ACCEPTABLE), tags: feeLimitTags(tenants) });
+    }
+    tenants = willing;
+    if (inc) for (const tenant of tenants) await saveSubscription(tenant, context, inc);
+  } catch (e) {
+    logger.error(`Live /search failed: ${e.message}`, { txn: context.transaction_id });
+    return nack(res, context, makeError(SELLER.INTERNAL_ERROR));
+  }
+  await ack(res, context);
+  for (const tenant of tenants) {
+    try {
+      await (inc ? sendWindow(tenant, context, inc) : sendFullCatalog(tenant, context));
+    } catch (e) {
+      logger.error(`Live on_search failed: ${e.message}`, { tenant_id: tenant.id, txn: context.transaction_id });
+    }
+  }
+};
+
 const handleSearch = async (req, res) => {
   try {
     const { context } = req.body;
     logger.info('ONDC /search received', { bap_id: context?.bap_id, domain: context?.domain, city: context?.city });
+
+    if (!isCertificationContext(context)) return await searchLive(req, res);
 
     await ack(res, context);
 
@@ -971,15 +1069,19 @@ const handleSelect = async (req, res) => {
       const fulfillments = order.fulfillments   || [];
 
       const tenantId = tenant.id || tenant.tenant_id;
-      const { quote, outOfStockItems: dbOutOfStock } = tenantId
-        ? await buildQuote(items, tenantId)
+      const { vendor: quotedVendor, quote, outOfStockItems: dbOutOfStock, error: orderError, live: liveTerms } = tenantId || !isCertificationContext(context)
+        ? await quoteForOrder(context, tenantId, order)
         : { quote: { price: { currency: 'INR', value: '30' }, breakup: [], ttl: 'P1D' }, outOfStockItems: [] };
+      if (orderError) {
+        await sendCallback(context.bap_uri, 'on_select', context, { error: orderError }, tenant);
+        return;
+      }
 
       // If this is the second select in a transaction where we already injected OOS,
       // suppress any DB-detected OOS — the BAP is proceeding with remaining items.
       const isOosRetrySelect = oosInjectedTxns.has(context.transaction_id);
       const outOfStockItems = isOosRetrySelect ? [] : [...dbOutOfStock];
-      if (!isOosRetrySelect) {
+      if (!isOosRetrySelect && !liveTerms) {
         for (const item of items) {
           if (forcedOutOfStockItems.has(item.id) && !outOfStockItems.includes(item.id)) {
             outOfStockItems.push(item.id);
@@ -1019,11 +1121,7 @@ const handleSelect = async (req, res) => {
       try {
         const providerId = order.provider?.id;
         if (providerId) {
-          const [vRows] = await pool.query(
-            `SELECT business_name, phone, email, gps, address, city, pincode, state FROM vendors WHERE tenant_id = ? AND (external_vendor_id = ? OR id = ?) LIMIT 1`,
-            [tenantId, String(providerId), providerId]
-          );
-          selectVendor = vRows[0] || null;
+          selectVendor = liveTerms ? quotedVendor : await fetchVendorForOrder(tenantId, providerId);
           providerName = selectVendor?.business_name || '';
         }
       } catch (_) {}
@@ -1050,8 +1148,8 @@ const handleSelect = async (req, res) => {
             const base = {
               id: f.id || 'f1',
               type: fType,
-              state: { descriptor: { code: 'Serviceable' } },
-              '@ondc/org/TAT': isBuyerDelivery ? 'P2D' : 'PT24H',
+              state: { descriptor: { code: liveTerms?.state || 'Serviceable' } },
+              '@ondc/org/TAT': isBuyerDelivery ? 'P2D' : (liveTerms ? liveTerms.tat || '' : 'PT24H'), // '' as in the contract: not delivered there
               '@ondc/org/category': f['@ondc/org/category'] || (isBuyerDelivery ? 'Standard Delivery' : 'Grocery'),
               '@ondc/org/provider_name': f['@ondc/org/provider_name'] || providerName,
               tracking: isBuyerDelivery ? true : false,
@@ -1110,6 +1208,8 @@ const handleSelect = async (req, res) => {
         }
       }
 
+      if (liveTerms?.error) payload.error = liveTerms.error;
+
       // Only include error block when items are actually out of stock (ONDC spec 40002)
       if (outOfStockItems.length > 0) {
         payload.error = makeError(SELLER.ITEM_QTY_UNAVAILABLE,
@@ -1155,12 +1255,14 @@ const handleInit = async (req, res) => {
         ...incomingOrder,
         items: normalizeOrderItems(incomingOrder.items, incomingOrder.provider),
       };
-      const items = order.items;
-
       const tenantId = tenant.id || tenant.tenant_id;
-      const { quote } = tenantId
-        ? await buildQuote(items, tenantId)
+      const { quote, vendor: initVendor = null, error: orderError, live: liveTerms } = tenantId || !isCertificationContext(context)
+        ? await quoteForOrder(context, tenantId, order, { requireStock: true })
         : { quote: order.quote || { price: { currency: 'INR', value: '0' }, breakup: [], ttl: 'P1D' } };
+      if (orderError) {
+        await sendCallback(context.bap_uri, 'on_init', context, { error: orderError }, tenant);
+        return;
+      }
       const orderObj = buildOrderObject(
         context,
         { ...body.message, order },
@@ -1169,10 +1271,6 @@ const handleInit = async (req, res) => {
         tenant
       );
 
-      // Fetch vendor for tags (tax_number, provider_tax_number, provider_name)
-      const initVendor = tenantId
-        ? await fetchVendorForOrder(tenantId, order.provider?.id).catch(() => null)
-        : null;
       const providerName = initVendor?.business_name || order.provider?.descriptor?.name || '';
 
       // on_init must NOT include order.id or order.state (Pramaan validation)
@@ -1206,6 +1304,7 @@ const handleInit = async (req, res) => {
             built.tracking = true;
             // on_init: strip start.instructions (not expected per spec)
             if (built.start) delete built.start.instructions;
+            liveTerms?.setTimes(built);
             return built;
           }),
           payment: {
@@ -1214,6 +1313,7 @@ const handleInit = async (req, res) => {
             '@ondc/org/buyer_app_finder_fee_type':   'percent',
             '@ondc/org/buyer_app_finder_fee_amount': '3',
             '@ondc/org/settlement_details':           buildSettlementDetails(),
+            ...liveTerms?.payment,
           },
           tags: buildInitTags(initVendor),
         },
@@ -1234,6 +1334,7 @@ const handleConfirm = async (req, res) => {
   // Deep-clone context so async callbacks always have full context even if req is GC'd
   const context = body.context ? JSON.parse(JSON.stringify(body.context)) : {};
   logger.info('ONDC /confirm received', { transaction_id: context?.transaction_id });
+  if (!isCertificationContext(context)) return live.confirm(req, res); // checks and holds the order before the ACK
 
   await ack(res, context);
 
@@ -1254,13 +1355,17 @@ const handleConfirm = async (req, res) => {
         message: { ...body.message, order },
       };
 
-      const vendor = tenant.id
-        ? await fetchVendorForOrder(tenant.id, order.provider?.id).catch(() => null)
-        : null;
+      const { vendor = null, quote: freshQuote } = tenant.id
+        ? await quoteForOrder(context, tenant.id, order, { requireStock: true })
+        : {};
 
       if (order.id) {
+        // Load first, then look again: no await between the look and the set, so two /confirm can't both pass
+        await loadOrderEntry(order.id);
         const existing = confirmedOrderCache.get(order.id);
-        if (existing?.tenantId === tenant.id && existing.context.transaction_id === context.transaction_id) {
+        const sameOrder = existing?.tenantId === tenant.id && existing.context.transaction_id === context.transaction_id;
+        // fromDb without an answer = we stopped halfway last time, so carry on as if it were new
+        if (sameOrder && (existing.confirmationMessage || !existing.fromDb)) {
           if (existing.confirmationMessage) await sendCallback(context.bap_uri, 'on_confirm', context, existing.confirmationMessage, tenant);
           return;
         }
@@ -1273,27 +1378,13 @@ const handleConfirm = async (req, res) => {
       const isCurrentRun = () => confirmedOrderCache.get(order.id) === runEntry;
 
       // 1. Save to DB
-      if (tenant.id) await saveONDCOrder(tenant.id, confirmedBody, confirmedBody);
-
-      // 2. Push to CottKart
-      try {
-        const ckResult = await cottKartOrder.pushOrder(confirmedBody);
-        const cottKartOrderId = ckResult?.id || ckResult?.order_id;
-        if (cottKartOrderId) {
-          await pool.query(
-            `UPDATE ondc_orders SET cottkart_order_id = ? WHERE ondc_order_id = ?`,
-            [String(cottKartOrderId), order.id]
-          );
-        }
-      } catch (ckErr) {
-        logger.error('CottKart pushOrder failed (non-blocking):', ckErr.message);
+      if (tenant.id) {
+        await saveONDCOrder(tenant.id, confirmedBody, { vendorId: vendor?.id, isTest: isCertificationContext(context) });
       }
 
-      // 3. Send on_confirm
+      // 2. Send on_confirm (certification orders never reach CottKart)
       const now   = new Date().toISOString();
-      const quote = tenant.id
-        ? await buildQuote(order.items || [], tenant.id).then(r => r.quote).catch(() => order.quote)
-        : (order.quote || buildFallbackQuote(order.items || []));
+      const quote = freshQuote || order.quote || buildFallbackQuote(order.items || []);
 
       // Extract bap_terms from /confirm tags for echoing in on_confirm
       const bapTermsTag = (order.tags || []).find(t => t.code === 'bap_terms');
@@ -1341,6 +1432,7 @@ const handleConfirm = async (req, res) => {
           updated_at: order.updated_at || now,
         },
       };
+      if (tenant.id) await saveConfirmation(order.id, confirmationMessage);
       runEntry.confirmationMessage = confirmationMessage;
       await sendCallback(context.bap_uri, 'on_confirm', context, confirmationMessage, tenant);
 
@@ -1357,7 +1449,7 @@ const handleConfirm = async (req, res) => {
       // Trigger On-Network Logistics search (Flow A1) — fire-and-forget
       ;(async () => {
         try {
-          if (process.env.ONDC_ON_NETWORK_LOGISTICS !== 'true') return;
+          if (process.env.ONDC_ON_NETWORK_LOGISTICS !== 'true' || !isCertificationContext(context)) return;
           const lsDelay = ms => new Promise(r => setTimeout(r, ms));
           const lsCancelled = () => !isCurrentRun() || cancelledOrders.has(order.id);
           // Send Pending (Accepted) → Packed → Agent-assigned immediately (before LSP mock relay fires at ~5s)
@@ -1469,9 +1561,7 @@ const handleConfirm = async (req, res) => {
           const cacheEntry = confirmedOrderCache.get(order.id);
           if (cacheEntry) cacheEntry.currentFulfillmentState = step.fulfillmentState;
           // Persist status to DB so settlements and dashboard reflect real lifecycle
-          const DB_STATUS_MAP = { 'Packed': 'packed', 'Order-picked-up': 'shipped', 'Out-for-delivery': 'out_for_delivery', 'Order-delivered': 'delivered' };
-          const dbStatus = DB_STATUS_MAP[step.fulfillmentState];
-          if (dbStatus) updateOrderStatus(order.id, dbStatus).catch(e => logger.warn('DB status update failed (non-blocking):', e.message));
+          updateOrderStatus(order.id, step.fulfillmentState, { source: 'test', tenantId: tenant.id }).catch(e => logger.warn('DB status update failed (non-blocking):', e.message));
           logger.info('Auto on_status sent', { order_id: order.id, ...step });
 
           await delay(step.delayAfter);
@@ -1657,7 +1747,7 @@ const handleConfirm = async (req, res) => {
 
           // ACK received for the explicitly selected merchant cancellation.
           cancelledOrders.add(order.id);
-          updateOrderStatus(order.id, 'Cancelled').catch(e => logger.warn('DB cancel update failed (non-blocking):', e.message));
+          await updateOrderStatus(order.id, 'rto_initiated', { source: 'test', tenantId: tenant.id, detail: `reason ${reason_id}` }).catch(e => logger.warn('DB cancel update failed (non-blocking):', e.message));
           markRetailOrderCancelled(order.id);
           logger.info('Auto merchant RTO on_cancel ACK — proceeding with RTO sequence', { order_id: order.id });
 
@@ -1667,6 +1757,7 @@ const handleConfirm = async (req, res) => {
           await sendCallback(context.bap_uri, 'on_status', { ...context, message_id: uuidv4() }, { order: rtoDelvPayload }, tenant);
           const e2 = confirmedOrderCache.get(order.id);
           if (e2) e2.currentFulfillmentState = 'RTO-Delivered';
+          await updateOrderStatus(order.id, 'rto_delivered', { source: 'test', tenantId: tenant.id }).catch(e => logger.warn('DB status update failed:', e.message));
           logger.info('Auto RTO-Delivered on_status sent', { order_id: order.id });
         } catch (rtoErr) {
           logger.warn('Auto merchant RTO on_cancel failed (non-blocking):', rtoErr.message);
@@ -1696,6 +1787,9 @@ const handleConfirm = async (req, res) => {
 
     } catch (err) {
       logger.error('handleConfirm processing failed:', err.message);
+      // Not confirmed, so the buyer app's retry must be processed, not treated as a repeat
+      const failedId = body.message?.order?.id;
+      if (confirmedOrderCache.get(failedId)?.context === context) confirmedOrderCache.delete(failedId);
       if (context?.bap_uri) {
         await sendCallback(context.bap_uri, 'on_confirm', context, {
           error: makeError(SELLER.ORDER_CONFIRM_ERROR, err.message),
@@ -1711,43 +1805,18 @@ const handleStatus = async (req, res) => {
     const context    = body.context;
     const ondcOrderId = body.message?.order_id;
     logger.info('ONDC /status received', { order_id: ondcOrderId });
+    if (!isCertificationContext(context)) return await live.status(req, res);
 
+    const cachedEntry = await loadOrderEntry(ondcOrderId, context);
     await ack(res, context);
 
     const tenant = await resolveTenant(context?.bpp_id);
     if (!tenant?.id && !process.env.ONDC_SIGNING_PRIVATE_KEY) return;
 
     try {
-      const [rows] = tenant.id
-        ? await pool.query(
-            `SELECT * FROM ondc_orders WHERE ondc_order_id = ? AND tenant_id = ?`,
-            [ondcOrderId, tenant.id]
-          )
-        : await pool.query(
-            `SELECT * FROM ondc_orders WHERE ondc_order_id = ? LIMIT 1`,
-            [ondcOrderId]
-          );
-      const dbOrder = rows[0] || null;
-      let currentStatus = dbOrder?.status || 'Accepted';
-      logger.info('handleStatus order lookup', { ondcOrderId, found: !!dbOrder, status: currentStatus });
-
-      // If order was cancelled in-memory (triggerMerchantCancel), DB may lag — override immediately
-      if (cancelledOrders.has(ondcOrderId)) {
-        currentStatus = 'Cancelled';
-      } else if (dbOrder?.cottkart_order_id) {
-        try {
-          const ckStatus = await cottKartOrder.fetchOrderStatus(dbOrder.cottkart_order_id);
-          if (ckStatus?.status && ckStatus.status !== currentStatus) {
-            currentStatus = ckStatus.status;
-            await updateOrderStatus(ondcOrderId, currentStatus);
-          }
-        } catch (e) {
-          logger.warn('CottKart status fetch failed:', e.message);
-        }
-      }
-
-      // Build full order object — use cached confirm order if available
-      const cachedEntry = confirmedOrderCache.get(ondcOrderId) || null;
+      const { order: currentStatus, fulfillment: fulfillmentCode } = cancelledOrders.has(ondcOrderId)
+        ? STATUS.cancelled
+        : STATUS[toStatus(cachedEntry?.currentFulfillmentState) || 'confirmed'];
 
       // For cancelled orders: use buildStatusPayload with last known fulfillment state
       // (handles RTO fulfillment structure correctly)
@@ -1756,22 +1825,13 @@ const handleStatus = async (req, res) => {
         // RTO states need special dual-fulfillment structure
         const isRtoState = ['RTO-Initiated', 'RTO-Delivered'].includes(lastState);
         const cancelFulfillmentState = isRtoState ? lastState : 'Cancelled';
-        const statusPayload = buildStatusPayload(ondcOrderId, cachedEntry?.order || dbOrder, cancelFulfillmentState, 'Cancelled', cachedEntry?.vendor || null);
+        const statusPayload = buildStatusPayload(ondcOrderId, cachedEntry?.order || null, cancelFulfillmentState, 'Cancelled', cachedEntry?.vendor || null);
         await sendCallback(context.bap_uri, 'on_status', context, { order: statusPayload }, tenant);
         relayStatusToLogistics(ondcOrderId).catch(() => {});
         logger.info('handleStatus: cancelled order response', { ondcOrderId, lastState: cancelFulfillmentState });
         return;
       }
 
-      // Map order state → valid ONDC fulfillment state code
-      const fulfillmentStateMap = {
-        'Created':     'Pending',
-        'Accepted':    'Pending',
-        'In-progress': 'Order-picked-up',
-        'Completed':   'Order-delivered',
-        'Cancelled':   'Cancelled',
-      };
-      const fulfillmentCode = fulfillmentStateMap[currentStatus] || 'Pending';
       const cachedOrder = cachedEntry?.order || null;
       const cachedVendor = cachedEntry?.vendor || null;
       const vendor = cachedVendor || (tenant.id
@@ -1827,51 +1887,61 @@ const handleCancel = async (req, res) => {
     const { order_id, cancellation_reason_id } = body.message || {};
     logger.info('ONDC /cancel received', { order_id });
 
-    // Flow 7 (Non Cancellable): NACK if order already delivered/in RTO.
-    // Flow 2 (Buyer Cancel): ACK if order is still in-progress and can be cancelled.
-    const cachedEntry = confirmedOrderCache.get(order_id);
-    const currentState = cachedEntry?.currentFulfillmentState || '';
-    // Already cancelled — ACK silently (idempotent retry, e.g. Workbench retries /cancel)
-    if (currentState === 'Cancelled') {
-      logger.info('ONDC /cancel idempotent ACK — order already cancelled', { order_id });
-      return ack(res, context);
+    // Everything that can go wrong happens before the ACK, so the buyer app can retry.
+    const certification = isCertificationContext(context);
+    let cachedEntry, currentState;
+    try {
+      if (!certification) {
+        if (await live.answeredEarly('on_cancel', order_id, context, res)) return;
+        if (!/^\d{3}$/.test(cancellation_reason_id)) return nack(res, context, makeError(SELLER.INVALID_CANCEL_REASON));
+      }
+      cachedEntry = await loadOrderEntry(order_id, context);
+      if (!cachedEntry && !certification) return nack(res, context, makeError(SELLER.ORDER_NOT_FOUND));
+      currentState = cachedEntry?.currentFulfillmentState || '';
+
+      // Flow 7 (Non Cancellable): NACK if order already delivered/in RTO. Live orders: also once picked up.
+      // Flow 2 (Buyer Cancel): ACK if order is still in-progress and can be cancelled.
+      const NON_CANCELLABLE = new Set(['Order-delivered', 'RTO-Initiated', 'RTO-Delivered']);
+      const refused = certification
+        ? NON_CANCELLABLE.has(currentState)
+        : currentState !== 'Cancelled' && !canMove(toStatus(currentState), 'cancelled');
+      if (refused) {
+        logger.info('ONDC /cancel NACK — order not cancellable in current state', { order_id, currentState });
+        return nack(res, context, makeError(SELLER.CANCEL_NOT_POSSIBLE, 'Order cannot be cancelled in current state'));
+      }
+      // Already cancelled, or another /cancel is being handled — ACK silently (e.g. Workbench retries /cancel)
+      if (currentState === 'Cancelled' || cancelledOrders.has(order_id)) {
+        logger.info('ONDC /cancel idempotent ACK — order already cancelled', { order_id });
+        return ack(res, context);
+      }
+      cancelledOrders.add(order_id);  // Stop auto-status sequence
+
+      if (!certification && !await live.cancelAtCottkart(cachedEntry.tenantId, cachedEntry.cottkartOrderId, cancellation_reason_id)) {
+        cancelledOrders.delete(order_id);
+        return nack(res, context, makeError(SELLER.CANCEL_NOT_POSSIBLE));
+      }
+      const moved = certification
+        ? await updateOrderStatus(order_id, 'cancelled', { detail: `reason ${cancellation_reason_id || '001'} by ${context.bap_id}`, tenantId: cachedEntry?.tenantId })
+        : await live.saveBuyerCancel(order_id, cachedEntry.tenantId, cancellation_reason_id, context.bap_id, context.message_id);
+      if (!certification && !moved.changed) return ack(res, context); // another server or a CottKart event was first, and sends the on_cancel
+    } catch (err) {
+      logger.error(`/cancel ${order_id} failed, buyer app must retry: ${err.message}`);
+      cancelledOrders.delete(order_id);
+      return nack(res, context, makeError(SELLER.INTERNAL_ERROR));
     }
-    const NON_CANCELLABLE = new Set(['Order-delivered', 'RTO-Initiated', 'RTO-Delivered']);
-    if (NON_CANCELLABLE.has(currentState)) {
-      logger.info('ONDC /cancel NACK — order not cancellable in current state', { order_id, currentState });
-      return nack(res, context, makeError(SELLER.CANCEL_NOT_POSSIBLE, 'Order cannot be cancelled in current state'));
-    }
-    cancelledOrders.add(order_id);  // Stop auto-status sequence
+    // Mark cache as Cancelled so any subsequent /cancel is only ACKed
+    if (cachedEntry) cachedEntry.currentFulfillmentState = 'Cancelled';
     await ack(res, context);
 
     const tenant = await resolveTenant(context?.bpp_id);
     if (!tenant) return;
 
     try {
-      const [rows] = await pool.query(
-        `SELECT * FROM ondc_orders WHERE ondc_order_id = ? AND tenant_id = ?`,
-        [order_id, tenant.id]
-      );
-      const dbOrder = rows[0] || null;
+      // Stop the courier too, if a logistics order was placed
+      markRetailOrderCancelled(order_id);
+      cancelLogisticsOrder(order_id).catch(e => logger.error(`Courier cancel failed for ${order_id}: ${e.message}`));
+      if (!certification) return await live.answerBuyer(order_id); // the on_cancel was saved with the cancel
 
-      if (dbOrder?.cottkart_order_id) {
-        try {
-          await cottKartOrder.cancelOrder(dbOrder.cottkart_order_id, cancellation_reason_id);
-        } catch (e) {
-          logger.warn('CottKart cancel failed:', e.message);
-        }
-      }
-
-      if (dbOrder) {
-        await pool.query(
-          `UPDATE ondc_orders SET status = 'cancelled', cancelled_at = NOW(), updated_at = NOW()
-           WHERE ondc_order_id = ?`,
-          [order_id]
-        );
-      }
-
-      // Mark cache as Cancelled so any subsequent /cancel gets NACK
-      if (cachedEntry) cachedEntry.currentFulfillmentState = 'Cancelled';
       const cachedOrder = cachedEntry?.order || null;
       const cachedVendor = cachedEntry?.vendor || null;
       // updated_at must be >= on_cancel context.timestamp (sendCallback sets it slightly after now)
@@ -1879,121 +1949,12 @@ const handleCancel = async (req, res) => {
       const cancelTime = context?.timestamp ? new Date(context.timestamp).getTime() : 0;
       const now = new Date(Math.max(Date.now() + 1, cancelTime + 1)).toISOString();
 
-      // Spec: on_cancel fulfillments need cancel_request + precancel_state tags
-      const preCancelState = currentState || 'Pending';
-      const cancelFulfillmentTags = [
-        {
-          code: 'cancel_request',
-          list: [
-            { code: 'reason_id',    value: cancellation_reason_id || '001' },
-            { code: 'initiated_by', value: context.bap_id || 'buyerNP.com' },
-          ],
-        },
-        {
-          code: 'precancel_state',
-          list: [
-            { code: 'fulfillment_state', value: preCancelState },
-            { code: 'updated_at',        value: cachedOrder?.updated_at || now },
-          ],
-        },
-      ];
-
-      // Build Cancel fulfillment with quote_trail tags (SDK spec: separate Cancel-type fulfillment)
-      const cancelFulfillmentId = `cancel_${order_id}`;
-      // Contract v1.2.0: on full cancel, only zero out "item" breakup prices.
-      // Keep delivery/packing/tax/misc charges — updated quote = sum of non-item charges.
-      let cancelledQuote = cachedOrder?.quote ? JSON.parse(JSON.stringify(cachedOrder.quote)) : null;
-      const quoteTrailTags = [];
-      if (cancelledQuote?.breakup) {
-        let nonItemTotal = 0;
-        for (const item of cancelledQuote.breakup) {
-          const price = parseFloat(item.price?.value || '0');
-          const titleType = item['@ondc/org/title_type'] || '';
-          if (titleType === 'item') {
-            // Zero out item prices + quantities, add negative quote_trail
-            if (price !== 0) {
-              quoteTrailTags.push({
-                code: 'quote_trail',
-                list: [
-                  { code: 'type',     value: 'item' },
-                  { code: 'id',       value: item['@ondc/org/item_id'] || '' },
-                  { code: 'currency', value: 'INR' },
-                  { code: 'value',    value: `${-1 * price}` },
-                ],
-              });
-            }
-            item.price.value = '0.00';
-            if (item['@ondc/org/item_quantity']) item['@ondc/org/item_quantity'].count = 0;
-          } else {
-            // delivery, packing, tax, misc — keep as-is
-            nonItemTotal += price;
-          }
-        }
-        cancelledQuote.price.value = nonItemTotal.toFixed(2);
-        // Strip item.tags with code "quote" — on_cancel validator only allows item-level tag codes
-        for (const bu of cancelledQuote.breakup) {
-          if (bu.item?.tags) {
-            bu.item.tags = bu.item.tags.filter(t => t.code !== 'quote');
-            if (!bu.item.tags.length) delete bu.item.tags;
-          }
-        }
-      }
-
-      // Items: original items with count=0 + copies pointing to Cancel fulfillment
-      const originalItems = (cachedOrder?.items || []);
-      const cancelItems = [];
-      for (const item of originalItems) {
-        cancelItems.push({ ...item, quantity: { count: 0 } });
-        cancelItems.push({ id: item.id, quantity: { count: item.quantity?.count || 1 }, fulfillment_id: cancelFulfillmentId });
-      }
-
-      const cancelTypeFulfillment = {
-        id:    cancelFulfillmentId,
-        type:  'Cancel',
-        state: { descriptor: { code: 'Cancelled' } },
-        tags:  quoteTrailTags,
-      };
-
-      const cancelPayload = cachedOrder ? {
-        id:    order_id,
-        state: 'Cancelled',
-        provider:  cachedOrder.provider,
-        items:     cancelItems,
-        billing:   cachedOrder.billing,
-        quote:     cancelledQuote || cachedOrder.quote,
-        payment: {
-          ...(cachedOrder.payment || {}),
-          '@ondc/org/buyer_app_finder_fee_type':   'percent',
-          '@ondc/org/buyer_app_finder_fee_amount': '3',
-          '@ondc/org/settlement_details':           buildSettlementDetails(),
-          status: 'PAID',
-        },
-        cancellation: {
-          cancelled_by: context.bap_id || 'buyerNP.com',
-          reason: { id: cancellation_reason_id || '001' },
-        },
-        fulfillments: [
-          ...(cachedOrder.fulfillments || []).map(f => ({
-            ...buildFulfillmentWithLocation(f, cachedVendor, 'Cancelled', now),
-            tags: cancelFulfillmentTags,
-          })),
-          cancelTypeFulfillment,
-        ],
-        created_at:  cachedOrder.created_at || now,
-        updated_at:  now,
-      } : {
-        id:    order_id,
-        state: 'Cancelled',
-        cancellation: {
-          cancelled_by: context.bap_id || 'buyerNP.com',
-          reason: { id: cancellation_reason_id || '001' },
-        },
-        fulfillments: [
-          { id: 'f1', state: { descriptor: { code: 'Cancelled' } }, tags: cancelFulfillmentTags },
-          cancelTypeFulfillment,
-        ],
-        updated_at: now,
-      };
+      const cancelPayload = buildCancelPayload(order_id, cachedOrder, cachedVendor, {
+        preCancelState: currentState || 'Pending',
+        reasonId: cancellation_reason_id || '001',
+        cancelledBy: context.bap_id || 'buyerNP.com',
+        now,
+      });
 
       await sendCallback(context.bap_uri, 'on_cancel', context, {
         order: cancelPayload,
@@ -2004,6 +1965,124 @@ const handleCancel = async (req, res) => {
   } catch (err) {
     logger.error('handleCancel failed:', err.message);
   }
+};
+
+// The full-cancel on_cancel order, for /cancel and for cancels that come from CottKart (orderEvents.js)
+const buildCancelPayload = (order_id, cachedOrder, cachedVendor, { preCancelState, reasonId, cancelledBy, now }) => {
+  // Spec: on_cancel fulfillments need cancel_request + precancel_state tags
+  const cancelFulfillmentTags = [
+    {
+      code: 'cancel_request',
+      list: [
+        { code: 'reason_id',    value: reasonId },
+        { code: 'initiated_by', value: cancelledBy },
+      ],
+    },
+    {
+      code: 'precancel_state',
+      list: [
+        { code: 'fulfillment_state', value: preCancelState },
+        { code: 'updated_at',        value: cachedOrder?.updated_at || now },
+      ],
+    },
+  ];
+
+  // Build Cancel fulfillment with quote_trail tags (SDK spec: separate Cancel-type fulfillment)
+  const cancelFulfillmentId = `cancel_${order_id}`;
+  // Contract v1.2.0: on full cancel, only zero out "item" breakup prices.
+  // Keep delivery/packing/tax/misc charges — updated quote = sum of non-item charges.
+  let cancelledQuote = cachedOrder?.quote ? JSON.parse(JSON.stringify(cachedOrder.quote)) : null;
+  const quoteTrailTags = [];
+  if (cancelledQuote?.breakup) {
+    let nonItemTotal = 0;
+    for (const item of cancelledQuote.breakup) {
+      const price = parseFloat(item.price?.value || '0');
+      const titleType = item['@ondc/org/title_type'] || '';
+      if (titleType === 'item') {
+        // Zero out item prices + quantities, add negative quote_trail
+        if (price !== 0) {
+          quoteTrailTags.push({
+            code: 'quote_trail',
+            list: [
+              { code: 'type',     value: 'item' },
+              { code: 'id',       value: item['@ondc/org/item_id'] || '' },
+              { code: 'currency', value: 'INR' },
+              { code: 'value',    value: `${-1 * price}` },
+            ],
+          });
+        }
+        item.price.value = '0.00';
+        if (item['@ondc/org/item_quantity']) item['@ondc/org/item_quantity'].count = 0;
+      } else {
+        // delivery, packing, tax, misc — keep as-is
+        nonItemTotal += price;
+      }
+    }
+    cancelledQuote.price.value = nonItemTotal.toFixed(2);
+    // Strip item.tags with code "quote" — on_cancel validator only allows item-level tag codes
+    for (const bu of cancelledQuote.breakup) {
+      if (bu.item?.tags) {
+        bu.item.tags = bu.item.tags.filter(t => t.code !== 'quote');
+        if (!bu.item.tags.length) delete bu.item.tags;
+      }
+    }
+  }
+
+  // Items: original items with count=0 + copies pointing to Cancel fulfillment
+  const originalItems = (cachedOrder?.items || []);
+  const cancelItems = [];
+  for (const item of originalItems) {
+    cancelItems.push({ ...item, quantity: { count: 0 } });
+    cancelItems.push({ id: item.id, quantity: { count: item.quantity?.count || 1 }, fulfillment_id: cancelFulfillmentId });
+  }
+
+  const cancelTypeFulfillment = {
+    id:    cancelFulfillmentId,
+    type:  'Cancel',
+    state: { descriptor: { code: 'Cancelled' } },
+    tags:  quoteTrailTags,
+  };
+
+  return cachedOrder ? {
+    id:    order_id,
+    state: 'Cancelled',
+    provider:  cachedOrder.provider,
+    items:     cancelItems,
+    billing:   cachedOrder.billing,
+    quote:     cancelledQuote || cachedOrder.quote,
+    payment: {
+      ...(cachedOrder.payment || {}),
+      '@ondc/org/buyer_app_finder_fee_type':   'percent',
+      '@ondc/org/buyer_app_finder_fee_amount': '3',
+      '@ondc/org/settlement_details':           buildSettlementDetails(),
+      status: cachedOrder.payment?.type === 'ON-FULFILLMENT' ? 'NOT-PAID' : 'PAID',
+    },
+    cancellation: {
+      cancelled_by: cancelledBy,
+      reason: { id: reasonId },
+    },
+    fulfillments: [
+      ...(cachedOrder.fulfillments || []).map(f => ({
+        ...buildFulfillmentWithLocation(f, cachedVendor, 'Cancelled', now),
+        tags: cancelFulfillmentTags,
+      })),
+      cancelTypeFulfillment,
+    ],
+    created_at:  cachedOrder.created_at || now,
+    updated_at:  now,
+  } : {
+    id:    order_id,
+    state: 'Cancelled',
+    cancellation: {
+      cancelled_by: cancelledBy,
+      reason: { id: reasonId },
+    },
+    fulfillments: [
+      { id: 'f1', state: { descriptor: { code: 'Cancelled' } }, tags: cancelFulfillmentTags },
+      cancelTypeFulfillment,
+    ],
+    updated_at: now,
+  };
 };
 
 // handleUpdate — receives /update from BAP (settlement update, return requests, etc.)
@@ -2021,6 +2100,7 @@ const handleUpdate = async (req, res) => {
     bap_uri: context?.bap_uri,
   });
 
+  if (!isCertificationContext(context)) return live.update(req, res);
   await ack(res, context);
 
   // For any update_target — resolve order from cache and send appropriate on_update
@@ -2028,9 +2108,9 @@ const handleUpdate = async (req, res) => {
     (async () => {
       try {
         const tenant = await resolveTenant(context?.bpp_id);
-        const cachedEntry = confirmedOrderCache.get(order.id);
+        const cachedEntry = await loadOrderEntry(order.id, context);
         if (!cachedEntry) {
-          logger.warn(`handleUpdate ${update_target}: order not in cache`, { order_id: order.id });
+          logger.warn(`handleUpdate ${update_target}: order not found`, { order_id: order.id });
           return;
         }
         const { order: confirmedOrder, context: confirmedContext, vendor: cachedVendor, confirmTimestamp } = cachedEntry;
@@ -2446,7 +2526,7 @@ const triggerMerchantUpdate = async (req, res) => {
     const rawId = req.params.order_id;
     const order_id = rawId === 'latest' ? lastConfirmedOrderId : rawId;
     if (!order_id) return res.status(404).json({ error: 'No confirmed order in cache' });
-    const cachedEntry = confirmedOrderCache.get(order_id);
+    const cachedEntry = await loadOrderEntry(order_id);
     if (!cachedEntry) {
       return res.status(404).json({ error: 'Order not found in cache' });
     }
@@ -2465,6 +2545,32 @@ const triggerMerchantUpdate = async (req, res) => {
   }
 };
 
+// on_update for one return state, for the trigger below and for CottKart's return events (liveReturns.js)
+const buildReturnOnUpdate = (order, returnFl, state, paymentStatus, { vendor, updatedAt }) => {
+  const now = new Date().toISOString();
+  // Delivery fulfillments from confirmed order
+  const deliveryFulfillments = (order.fulfillments || []).filter(f => f.type !== 'Return' && f.type !== 'Cancel');
+  return {
+    id:    order.id,
+    state: 'Completed',
+    provider:  order.provider,
+    items:     order.items,
+    billing:   order.billing,
+    quote:     order.quote,
+    payment:   { ...(order.payment || {}), status: paymentStatus },
+    fulfillments: [
+      ...(deliveryFulfillments.length > 0
+        ? deliveryFulfillments
+        : [{ id: 'f1', type: 'Delivery' }]
+      ).map(f => buildFulfillmentWithLocation(f, vendor, 'Order-delivered', now)),
+      { ...returnFl, state: { descriptor: { code: state } } },
+    ],
+    tags: ORDER_TAGS,
+    created_at: order.created_at || now,
+    updated_at: updatedAt || order.updated_at || now,
+  };
+};
+
 // triggerMerchantReturnUpdate — sends unsolicited on_update for return flow states
 // Flow 4A (seller-approved return): Return_Approved → Return_Picked → Return_Delivered
 // Flow 4B (seller-rejected return): Return_Rejected
@@ -2477,7 +2583,7 @@ const triggerMerchantReturnUpdate = async (req, res) => {
     const order_id = rawId === 'latest' ? lastConfirmedOrderId : rawId;
     if (!order_id) return res.status(404).json({ error: 'No confirmed order in cache' });
 
-    const cachedEntry = confirmedOrderCache.get(order_id);
+    const cachedEntry = await loadOrderEntry(order_id);
     if (!cachedEntry) return res.status(404).json({ error: 'Order not found in cache' });
 
     const { order, context, vendor: cachedVendor, confirmTimestamp } = cachedEntry;
@@ -2505,7 +2611,7 @@ const triggerMerchantReturnUpdate = async (req, res) => {
           const deliveredPayload = buildStatusPayload(order_id, order, 'Order-delivered', 'Completed', vendor);
           await sendCallback(context.bap_uri, 'on_status', { ...context, message_id: uuidv4() }, { order: deliveredPayload }, tenant);
           if (cachedEntry) cachedEntry.currentFulfillmentState = 'Order-delivered';
-          updateOrderStatus(order_id, 'delivered').catch(e2 => logger.warn('DB status update failed:', e2.message));
+          updateOrderStatus(order_id, 'delivered', { source: 'test', tenantId: cachedEntry?.tenantId }).catch(e2 => logger.warn('DB status update failed:', e2.message));
           logger.info('on_status (Order-delivered) sent before Flow 4B rejection session', { order_id });
         } catch (e) {
           logger.warn('Failed to send Order-delivered before Flow 4B rejection session:', e.message);
@@ -2527,7 +2633,7 @@ const triggerMerchantReturnUpdate = async (req, res) => {
         const deliveredPayload = buildStatusPayload(order_id, order, 'Order-delivered', 'Completed', vendor);
         await sendCallback(context.bap_uri, 'on_status', { ...context, message_id: uuidv4() }, { order: deliveredPayload }, tenant);
         if (cachedEntry) cachedEntry.currentFulfillmentState = 'Order-delivered';
-        updateOrderStatus(order_id, 'delivered').catch(e2 => logger.warn('DB status update failed:', e2.message));
+        updateOrderStatus(order_id, 'delivered', { source: 'test', tenantId: cachedEntry?.tenantId }).catch(e2 => logger.warn('DB status update failed:', e2.message));
         logger.info('on_status (Order-delivered) sent before return sequence', { order_id });
         await new Promise(r => setTimeout(r, 2000));
       } catch (e) {
@@ -2589,34 +2695,11 @@ const triggerMerchantReturnUpdate = async (req, res) => {
       cachedEntry.returnContext = cachedEntry.returnContext || context;
     }
 
-    // Delivery fulfillments from confirmed order
-    const deliveryFulfillments = (order.fulfillments || []).filter(f => f.type !== 'Return' && f.type !== 'Cancel');
-
     const delay = ms => new Promise(r => setTimeout(r, ms));
     for (const returnState of steps) {
       const now = new Date().toISOString();
 
-      const returnFl = { ...baseReturnFl, state: { descriptor: { code: returnState } } };
-
-      const returnPayload = {
-        id:    order_id,
-        state: 'Completed',
-        provider:  order.provider,
-        items:     order.items,
-        billing:   order.billing,
-        quote:     order.quote,
-        payment:   { ...(order.payment || {}), status: 'PAID' },
-        fulfillments: [
-          ...(deliveryFulfillments.length > 0
-            ? deliveryFulfillments
-            : [{ id: 'f1', type: 'Delivery' }]
-          ).map(f => buildFulfillmentWithLocation(f, vendor, 'Order-delivered', now)),
-          returnFl,
-        ],
-        tags: ORDER_TAGS,
-        created_at: order.created_at || now,
-        updated_at: confirmTimestamp || order.updated_at || now,
-      };
+      const returnPayload = buildReturnOnUpdate(order, baseReturnFl, returnState, 'PAID', { vendor, updatedAt: confirmTimestamp });
 
       // Push N.O. log before HTTP callback
       const cbMsgId = uuidv4();
@@ -2745,7 +2828,7 @@ const triggerMerchantCancel = async (req, res) => {
     const order_id = rawId === 'latest' ? lastConfirmedOrderId : rawId;
     if (!order_id) return res.status(404).json({ error: 'No confirmed order in cache' });
     const { reason_id = '011', rto = false } = req.body || {};
-    const cachedEntry = confirmedOrderCache.get(order_id);
+    const cachedEntry = await loadOrderEntry(order_id);
     if (!cachedEntry) {
       return res.status(404).json({ error: 'Order not found in cache' });
     }
@@ -2756,7 +2839,7 @@ const triggerMerchantCancel = async (req, res) => {
     // Signal auto-sequence to stop for this order (same as handleCancel)
     cancelledOrders.add(order_id);
     // Persist Cancelled to DB so handleStatus returns correct state after server restart
-    updateOrderStatus(order_id, 'Cancelled').catch(e => logger.warn('DB cancel update failed (non-blocking):', e.message));
+    await updateOrderStatus(order_id, rto ? 'rto_initiated' : 'cancelled', { source: 'test', tenantId: cachedEntry?.tenantId, detail: `reason ${reason_id}` }).catch(e => logger.warn('DB cancel update failed (non-blocking):', e.message));
     // For Flow A2 (logistics RTO): suppress logistics Order-delivered relay + cancel LSP order
     markRetailOrderCancelled(order_id);
     cancelLogisticsOrder(order_id).catch(e => logger.warn("Logistics cancel failed (non-blocking):", e.message));
@@ -2876,6 +2959,7 @@ const triggerMerchantCancel = async (req, res) => {
           await sendCallback(context.bap_uri, 'on_status', { ...context, message_id: uuidv4() }, { order: rtoDelvPayload }, tenant);
           const e2 = confirmedOrderCache.get(order_id);
           if (e2) e2.currentFulfillmentState = 'RTO-Delivered';
+          await updateOrderStatus(order_id, 'rto_delivered', { source: 'test', tenantId: cachedEntry?.tenantId }).catch(e => logger.warn('DB status update failed:', e.message));
           logger.info('Auto RTO-Delivered on_status sent', { order_id });
         } catch (e) {
           logger.warn('Auto RTO on_status failed (non-blocking):', e.message);
@@ -2896,7 +2980,7 @@ const triggerMerchantStatus = async (req, res) => {
     const order_id = rawId === 'latest' ? lastConfirmedOrderId : rawId;
     if (!order_id) return res.status(404).json({ error: 'No confirmed order in cache' });
 
-    const cachedEntry = confirmedOrderCache.get(order_id);
+    const cachedEntry = await loadOrderEntry(order_id);
     if (!cachedEntry) return res.status(404).json({ error: 'Order not found in cache' });
 
     const { order, context, vendor: cachedVendor } = cachedEntry;
@@ -2928,6 +3012,10 @@ const triggerMerchantStatus = async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 };
+
+const paymentStatus = (order, fulfillmentState, orderState) => (order.payment?.type === 'ON-FULFILLMENT')
+  ? (fulfillmentState === 'Order-delivered' || orderState === 'Completed' ? 'PAID' : 'NOT-PAID')
+  : 'PAID';
 
 // Helper: build an on_status payload for a given fulfillment state + order state
 const buildStatusPayload = (order_id, order, fulfillmentState, orderState, vendor) => {
@@ -3063,9 +3151,7 @@ const buildStatusPayload = (order_id, order, fulfillmentState, orderState, vendo
     payment: {
       ...(order.payment || {}),
       '@ondc/org/settlement_details': buildSettlementDetails(),
-      status: (order.payment?.type === 'ON-FULFILLMENT')
-        ? (fulfillmentState === 'Order-delivered' || orderState === 'Completed' ? 'PAID' : 'NOT-PAID')
-        : 'PAID',
+      status: paymentStatus(order, fulfillmentState, orderState),
     },
     ...(documents ? { documents } : {}),
     tags:       ORDER_TAGS,
@@ -3084,7 +3170,7 @@ const triggerMerchantStatusSequence = async (req, res) => {
     const order_id = rawId === 'latest' ? lastConfirmedOrderId : rawId;
     if (!order_id) return res.status(404).json({ error: 'No confirmed order in cache' });
 
-    const cachedEntry = confirmedOrderCache.get(order_id);
+    const cachedEntry = await loadOrderEntry(order_id);
     if (!cachedEntry) return res.status(404).json({ error: 'Order not found in cache' });
 
     const { order, context, vendor: cachedVendor } = cachedEntry;
@@ -3153,38 +3239,15 @@ const handleTrack = async (req, res) => {
     const context  = body.context;
     const order_id = body.message?.order_id;
     logger.info('ONDC /track received', { order_id });
+    if (!isCertificationContext(context)) return await live.track(req, res);
 
+    const cachedTrack = await loadOrderEntry(order_id, context);
     await ack(res, context);
 
     const tenant = await resolveTenant(context?.bpp_id);
     if (!tenant?.id && !process.env.ONDC_SIGNING_PRIVATE_KEY) return;
 
     try {
-      const [rows] = tenant.id
-        ? await pool.query(
-            `SELECT * FROM ondc_orders WHERE ondc_order_id = ? AND tenant_id = ?`,
-            [order_id, tenant.id]
-          )
-        : await pool.query(
-            `SELECT * FROM ondc_orders WHERE ondc_order_id = ? LIMIT 1`,
-            [order_id]
-          );
-      const dbOrder = rows[0];
-
-      let trackingUrl    = null;
-      let trackingStatus = 'active';
-
-      if (dbOrder?.cottkart_order_id) {
-        try {
-          const tracking = await cottKartOrder.fetchTrackingInfo(dbOrder.cottkart_order_id);
-          if (tracking?.tracking_url) trackingUrl    = tracking.tracking_url;
-          if (tracking?.status)       trackingStatus = tracking.status;
-        } catch (e) {
-          logger.warn('Tracking fetch failed:', e.message);
-        }
-      }
-
-      const cachedTrack = confirmedOrderCache.get(order_id);
       const trackVendor = tenant.id
         ? (cachedTrack?.vendor || await fetchVendorForOrder(tenant.id, cachedTrack?.order?.provider?.id))
         : cachedTrack?.vendor || null;
@@ -3195,8 +3258,8 @@ const handleTrack = async (req, res) => {
       await sendCallback(context.bap_uri, 'on_track', context, {
         tracking: {
           id:     order_id,
-          url:    trackingUrl || `${subscriberUrl}/track/${order_id}`,
-          status: trackingStatus,
+          url:    `${subscriberUrl}/track/${order_id}`,
+          status: 'active',
           location: {
             gps:        trackGps,
             updated_at: trackNow,
@@ -3220,6 +3283,7 @@ const handleSupport = async (req, res) => {
     const body    = req.body;
     const context = body.context;
     logger.info('ONDC /support received');
+    if (!isCertificationContext(context)) return await live.support(req, res);
 
     ack(res, context);
 
@@ -3245,6 +3309,7 @@ const handleRating = async (req, res) => {
     const context = body.context;
     const { id, rating_category, value } = body.message || {};
     logger.info('ONDC /rating received', { id, rating_category, value });
+    if (!isCertificationContext(context)) return await live.rating(req, res);
 
     ack(res, context);
 
@@ -3274,6 +3339,7 @@ const handleInfo = async (req, res) => {
     const body    = req.body;
     const context = body.context;
     logger.info('ONDC /info received');
+    if (!isCertificationContext(context)) return await live.info(req, res);
 
     ack(res, context);
 
@@ -3424,8 +3490,8 @@ const buildIgmMessage = (origIssue, origContext, bppSubscriberId, allBppActions,
       images:     origIssue.description?.images     || [],
     },
     order_details:            origIssue.order_details,
-    expected_response_time:   { duration: 'PT2H' },
-    expected_resolution_time: { duration: 'P1D'  },
+    expected_response_time:   { duration: IGM_TIMES.response.duration },
+    expected_resolution_time: { duration: IGM_TIMES.resolution.duration },
     // IGM 1.x respondent_actions (backwards compat — use new format keys)
     issue_actions: {
       respondent_actions: allBppActions.map(a => ({
@@ -3482,6 +3548,7 @@ const handleIssue = async (req, res) => {
     const context = body.context;
     const issue   = body.message?.issue || {};
     logger.info('ONDC /issue received', { transaction_id: context?.transaction_id });
+    if (!isCertificationContext(context)) return await liveIgm.issue(req, res);
 
     ack(res, context);
 
@@ -3493,7 +3560,7 @@ const handleIssue = async (req, res) => {
 
     if (Array.isArray(issue.actions)) {
       const orderId = issue.refs?.find(r => r.ref_type === 'ORDER')?.ref_id;
-      const entry = confirmedOrderCache.get(orderId);
+      const entry = await loadOrderEntry(orderId, context); // also fills the cache that onClose reads
       const profile = getWorkflowProfile(entry);
       await igm2Workflow.handle(issue, context, tenant, profile === 'prepaid' ? 'igm' : profile);
       return;
@@ -3580,7 +3647,7 @@ const handleIssue = async (req, res) => {
     try {
       const igm1Parsed = parseIgm2Issue(body);
       try {
-        await pool.query(`
+        const saved = await pool.query(`
           INSERT INTO issue_grievances
             (tenant_id, transaction_id, issue_id, order_id, issue_type, category,
              sub_category, description, status, descriptor_code,
@@ -3611,13 +3678,14 @@ const handleIssue = async (req, res) => {
           igm1Parsed.fulfillmentId,
           JSON.stringify(body),
         ]);
+        emitIssueRaised(saved, tenant.id, context, issueId, igm1Parsed);
       } catch (e1) {
         logger.error(`IGM 1.0 persist FAILED: ${e1.message}`, {
           issue_id: issueId, sql_code: e1.code || null, sql_errno: e1.errno || null,
           issue_type: igm1Parsed.issueType, mapped_issue_type: mapIssueTypeToDb(igm1Parsed.issueType),
         });
         // Fallback without newer columns
-        await pool.query(`
+        const saved = await pool.query(`
           INSERT INTO issue_grievances
             (tenant_id, transaction_id, issue_id, order_id, issue_type, category,
              sub_category, description, status, raw_payload)
@@ -3628,6 +3696,7 @@ const handleIssue = async (req, res) => {
           igm1Parsed.orderId, mapIssueTypeToDb(igm1Parsed.issueType), igm1Parsed.category,
           igm1Parsed.subCategory, igm1Parsed.shortDesc || '', JSON.stringify(body),
         ]);
+        emitIssueRaised(saved, tenant.id, context, issueId, igm1Parsed);
         logger.info(`IGM 1.0 persist fallback succeeded for issue ${issueId}`);
       }
     } catch (e) {
@@ -4069,6 +4138,7 @@ const handleIssueStatus = async (req, res) => {
     // Support both message.issue_id (standard) and message.issue.id (some versions)
     const issue_id = body.message?.issue_id || body.message?.issue?.id;
     logger.info('ONDC /issue_status received', { issue_id, txn: context?.transaction_id });
+    if (!isCertificationContext(context)) return await liveIgm.issueStatus(req, res);
 
     await ack(res, context);
 
@@ -4312,6 +4382,7 @@ const triggerPushOnSearch = async (req, res) => {
     };
 
     for (const tenant of tenants) {
+      if (!isCertificationContext(context)) { if (tenant.ondc_live) await sendFullCatalog(tenant, context); continue; }
       const ondcConfig = resolveOndcConfig(tenant);
       const catalog    = await buildCatalog(tenant.id, ondcConfig, context.city);
       if (!catalog) continue;
@@ -4350,6 +4421,8 @@ const handleACK = (action) => async (req, res) => {
   pushTxnLog(`${action}_response`, body).catch(() => {});
   res.json(body);
 };
+const handleOnRecon = (req, res) =>
+  (isCertificationContext(req.body?.context) ? handleACK('on_recon') : handleLiveOnRecon)(req, res);
 
 // ─── Flow 11A — RSF 2.0 (Reconciliation and Settlement Framework) ────────────
 // BPP receives /recon from BAP (domain:ONDC:NTS10, version:2.0.0, message.orders format),
@@ -4358,6 +4431,8 @@ const handleRecon = async (req, res) => {
   try {
     const { context, message } = req.body;
     logger.info('ONDC /recon received', { txn: context?.transaction_id, domain: context?.domain });
+
+    if (!isCertificationContext(context)) return await handleLiveRecon(req, res);
 
     await ack(res, context);
 
@@ -4416,7 +4491,7 @@ const handleRecon = async (req, res) => {
           logger.error('on_recon auth header failed:', e.message);
         }
         const callbackUrl = `${context.bap_uri.replace(/\/+$/, '')}/on_recon`;
-        const resp = await axios.post(callbackUrl, payload, { headers, timeout: 30000 });
+        const resp = await postOutside(callbackUrl, payload, { headers, timeout: 30000 });
         logger.info(`on_recon → ${callbackUrl} [${resp.status}]`, { txn: context.transaction_id, orders: reconOrders.length });
         pushTxnLog('on_recon', payload).catch(() => {});
       } catch (e) {
@@ -4436,7 +4511,7 @@ const handleRecon = async (req, res) => {
 const triggerSendReconReceiver = async (req, res) => {
   try {
     const orderId = req.params.order_id === 'latest' ? lastConfirmedOrderId : req.params.order_id;
-    const cached  = orderId ? confirmedOrderCache.get(orderId) : null;
+    const cached  = await loadOrderEntry(orderId);
 
     if (!cached) {
       return res.status(404).json({ error: 'Order not found in cache. Run Flow 1A first.' });
@@ -4503,7 +4578,7 @@ const triggerSendReconReceiver = async (req, res) => {
     }
 
     const reconUrl = `${context.bap_uri.replace(/\/+$/, '')}/recon`;
-    const resp = await axios.post(reconUrl, payload, { headers, timeout: 30000 });
+    const resp = await postOutside(reconUrl, payload, { headers, timeout: 30000 });
     logger.info(`/recon (receiver) → ${reconUrl} [${resp.status}]`, { txn: context.transaction_id, order_id: order.id });
     pushTxnLog('recon', payload).catch(() => {});
 
@@ -4520,7 +4595,7 @@ const triggerSendReconReceiver = async (req, res) => {
 const triggerSendRecon = async (req, res) => {
   try {
     const orderId = req.params.order_id === 'latest' ? lastConfirmedOrderId : req.params.order_id;
-    const cached  = orderId ? confirmedOrderCache.get(orderId) : null;
+    const cached  = await loadOrderEntry(orderId);
 
     if (!cached) {
       return res.status(404).json({ error: 'Order not found in cache. Run Flow 1A first.' });
@@ -4569,7 +4644,21 @@ const triggerSendRecon = async (req, res) => {
   }
 };
 
+const live = createLiveHandlers({
+  normalizeOrderItems, buildFulfillmentWithLocation, buildConfirmTags, stripBreakupItemQuantity, buildStatusPayload, saveONDCOrder,
+});
+
 module.exports = {
+  buildStatusPayload,
+  buildCancelPayload,
+  buildIgmMessage,
+  buildIgmContext,
+  emitIssueRaised,
+  currentLiveOrder: stored => live.currentOrder(stored),
+  buildReturnOnUpdate,
+  buildRtoFulfillment,
+  buildPartialCancelUpdatePayload,
+  paymentStatus,
   setWorkflowProfile,
   handleSearch,
   handleSelect,
@@ -4585,6 +4674,7 @@ module.exports = {
   handleIssue,
   handleIssueStatus,
   handleRecon,
+  handleOnRecon,
   triggerSendRecon,
   triggerSendReconReceiver,
   handleACK,

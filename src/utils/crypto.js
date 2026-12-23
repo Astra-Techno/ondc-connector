@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const axios = require('axios');
 const { blake2b } = require('blakejs');
 
 // PKCS8 DER prefix for a raw 32-byte ed25519 private key (seed)
@@ -15,7 +16,7 @@ const buildPrivateKey = (rawBase64) => {
 
 // BLAKE-512 (blake2b with 64-byte output) hash of body — required by ONDC spec
 const blake512 = (body) => {
-  const data = typeof body === 'string' ? Buffer.from(body) : Buffer.from(JSON.stringify(body));
+  const data = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
   return Buffer.from(blake2b(data, undefined, 64)).toString('base64');
 };
 
@@ -45,64 +46,79 @@ const createAuthHeader = (signingPrivateKey, subscriberId, uniqueKeyId, body) =>
   }
 };
 
-// Verify incoming ONDC request Authorization header
-// Looks up the signing public key from ONDC registry and verifies signature
-const verifyAuthHeader = async (authHeader, body) => {
+// ─── Verifying inbound requests ───────────────────────────────────────────────
+// Registry keys by "subscriber|ukId". A missing key is remembered only briefly.
+const keyCache = new Map();
+const KEY_TTL_MS = 6 * 3600 * 1000;
+const MISS_TTL_MS = 60 * 1000;
+
+const registryLookupUrl = () => process.env.ONDC_REGISTRY_LOOKUP_URL ||
+  (/^prod/i.test(process.env.ONDC_ENV || '') ? 'https://prod.registry.ondc.org/v2.0/lookup' : 'https://preprod.registry.ondc.org/v2.0/lookup');
+
+// Returns the base64 signing key, or null if the registry doesn't know it. Throws if the registry is down.
+const fetchSigningKey = async (subscriberId, ukId) => {
+  const cacheKey = `${subscriberId}|${ukId}`;
+  const hit = keyCache.get(cacheKey);
+  if (hit && hit.until > Date.now()) return hit.key;
+
+  const body = { subscriber_id: subscriberId };
+  const { data } = await axios.post(registryLookupUrl(), body, {
+    timeout: 5000,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: createAuthHeader(process.env.ONDC_SIGNING_PRIVATE_KEY, process.env.ONDC_SUBSCRIBER_ID, process.env.ONDC_UNIQUE_KEY_ID, body),
+    },
+  });
+  if (!Array.isArray(data)) throw new Error(`unexpected registry answer: ${JSON.stringify(data).slice(0, 200)}`);
+  const entry = data.find(s => (s.ukId || s.unique_key_id) === ukId);
+  const key = entry?.signing_public_key || null;
+
+  if (keyCache.size > 5000) keyCache.clear(); // shortcut: full clear, use an LRU if buyer apps ever exceed this
+  keyCache.set(cacheKey, { key, until: Date.now() + (key ? KEY_TTL_MS : MISS_TTL_MS) });
+  return key;
+};
+
+// Checks an ONDC Authorization header against the raw request body.
+// Returns { ok, reason, unavailable }. unavailable = we could not check, as opposed to a bad signature.
+const verifyAuthHeader = async (authHeader, rawBody, expectedSubscriber) => {
+  const bad = reason => ({ ok: false, reason });
+  if (!authHeader) return bad('no Authorization header');
+
+  const parts = {};
+  for (const part of authHeader.replace(/^Signature\s+/i, '').split(',')) {
+    const at = part.indexOf('=');
+    if (at > 0) parts[part.slice(0, at).trim()] = part.slice(at + 1).trim().replace(/^"|"$/g, '');
+  }
+  const { keyId, created, expires, signature } = parts;
+  if (!keyId || !signature || !created || !expires) return bad('malformed Authorization header');
+
+  const now = Math.floor(Date.now() / 1000);
+  if (!(Number(expires) >= now)) return bad('signature expired');
+  if (!(Number(created) <= now + 60)) return bad('signature created in the future');
+
+  const [subscriberId, ukId] = keyId.split('|');
+  if (!expectedSubscriber || subscriberId !== expectedSubscriber) {
+    return bad(`signed by ${subscriberId}, but the request says ${expectedSubscriber}`);
+  }
+
+  let publicKeyBase64;
   try {
-    if (!authHeader) return false;
+    publicKeyBase64 = await fetchSigningKey(subscriberId, ukId);
+  } catch (e) {
+    return { ok: false, unavailable: true, reason: `registry lookup failed: ${e.message}` };
+  }
+  if (!publicKeyBase64) return bad(`key ${ukId} of ${subscriberId} is not in the registry`);
 
-    // Parse Authorization header
-    const parts = {};
-    authHeader.replace(/^Signature\s+/, '').split(',').forEach(part => {
-      const [k, ...v] = part.trim().split('=');
-      parts[k.trim()] = v.join('=').replace(/^"|"$/g, '');
-    });
-
-    const { keyId, created, expires, signature } = parts;
-    if (!keyId || !signature) return false;
-
-    // Check expiry
-    const now = Math.floor(Date.now() / 1000);
-    if (expires && parseInt(expires) < now) {
-      return false; // Expired
-    }
-
-    // keyId format: subscriberId|uniqueKeyId|algorithm
-    const [subscriberId, uniqueKeyId] = keyId.split('|');
-
-    // Look up public key from ONDC registry
-    let publicKeyBase64 = null;
-    try {
-      const axios = require('axios');
-      const registryUrl = process.env.ONDC_REGISTRY_URL || 'https://preprod.registry.ondc.org/ondc/lookup';
-      const response = await axios.post(registryUrl, { subscriber_id: subscriberId }, { timeout: 5000 });
-      const subscriber = response.data?.find?.(s => s.unique_key_id === uniqueKeyId);
-      publicKeyBase64 = subscriber?.signing_public_key;
-    } catch (e) {
-      // If registry lookup fails, skip verification (log it)
-      const logger = require('./logger');
-      logger.warn('Registry lookup failed for verification:', e.message);
-      return true; // Permissive fallback — tighten for production
-    }
-
-    if (!publicKeyBase64) return true; // Key not found — permissive fallback
-
-    // Reconstruct signing string
-    const bodyHash      = blake512(body);
-    const signingString = `(created): ${created}\n(expires): ${expires}\ndigest: BLAKE-512=${bodyHash}`;
-
-    // Build public key object and verify
-    const rawPubKey = Buffer.from(publicKeyBase64, 'base64');
-    // DER prefix for ed25519 public key (SubjectPublicKeyInfo)
+  try {
     const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
-    const spkiKey    = Buffer.concat([spkiPrefix, rawPubKey.slice(0, 32)]);
-    const publicKey  = crypto.createPublicKey({ key: spkiKey, format: 'der', type: 'spki' });
-
-    return crypto.verify(null, Buffer.from(signingString), publicKey, Buffer.from(signature, 'base64'));
-  } catch (err) {
-    const logger = require('./logger');
-    logger.warn('verifyAuthHeader error:', err.message);
-    return false;
+    const publicKey = crypto.createPublicKey({
+      key: Buffer.concat([spkiPrefix, Buffer.from(publicKeyBase64, 'base64').subarray(0, 32)]), format: 'der', type: 'spki',
+    });
+    const signingString = `(created): ${created}\n(expires): ${expires}\ndigest: BLAKE-512=${blake512(rawBody)}`;
+    return crypto.verify(null, Buffer.from(signingString), publicKey, Buffer.from(signature, 'base64'))
+      ? { ok: true } : bad('signature does not match the body');
+  } catch (e) {
+    return bad(`cannot verify: ${e.message}`);
   }
 };
 

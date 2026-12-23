@@ -1,6 +1,7 @@
 const axios = require('axios');
 const logger = require('../../utils/logger');
 const { ondcTrace } = require('../../utils/logger');
+const { isCertificationContext } = require('./workflowPolicy');
 
 const ANALYTICS_URL =
   process.env.ONDC_ANALYTICS_URL ||
@@ -56,7 +57,36 @@ const scrubPII = (payload) => {
     }
   };
 
+  // Complaints (IGM 1.0 and 2.0) name people in many places: actors[].info, complainant_info, actions, resolution_provider…
+  const scrubPeople = (value) => {
+    if (!value || typeof value !== 'object') return;
+    for (const [key, inner] of Object.entries(value)) {
+      if (['phone', 'email', 'respondentEmail'].includes(key)) {
+        if (inner) value[key] = key === 'phone' ? '9999999999' : 'buyer@example.com';
+      } else {
+        if (['person', 'actor_details', 'complainant_info', 'billing'].includes(key) && inner?.name) inner.name = 'Buyer';
+        scrubPeople(inner);
+      }
+    }
+  };
+
+  // Live orders: also who and where exactly. Certification checks these logs, so there it stays as it was certified.
+  const hideWhere = place => {
+    for (const key of ['name', 'building', 'street', 'locality']) if (place?.[key]) place[key] = key === 'name' ? 'Buyer' : 'XXX';
+  };
+  if (clone.message?.order && !isCertificationContext(clone.context)) {
+    const { billing, fulfillments } = clone.message.order;
+    hideWhere(billing?.address);
+    for (const { end } of fulfillments || []) {
+      if (end?.person?.name) end.person.name = 'Buyer';
+      hideWhere(end?.location?.address);
+      // about 1 km
+      if (typeof end?.location?.gps === 'string') end.location.gps = end.location.gps.split(',').map(v => Number(v).toFixed(2)).join(',');
+    }
+  }
+
   if (clone.message?.order) scrubOrder(clone.message.order);
+  scrubPeople(clone.message?.issue);
   return clone;
 };
 
@@ -104,6 +134,15 @@ const pushTxnLogWithAuth = async (payload, authHeader, retries = 1) => {
   return { ok: false, ...lastError };
 };
 
+// For the alert job: pushes since the last call, or null while there are fewer than atLeast (they keep counting)
+const pushStats = { total: 0, failed: 0 };
+const takeLogPushStats = atLeast => {
+  if (pushStats.total < atLeast) return null;
+  const stats = { ...pushStats };
+  pushStats.total = pushStats.failed = 0;
+  return stats;
+};
+
 // Push one transaction log entry to ONDC Network Observability.
 const pushTxnLog = async (type, data, retries = 3) => {
   const token = getAnalyticsToken();
@@ -122,6 +161,7 @@ const pushTxnLog = async (type, data, retries = 3) => {
     np_id: subscriberId,
     data: scrubPII(enrichLogData(data)),
   };
+  pushStats.total++;
   const authHeaders = [`Bearer ${token}`, token];
 
   let lastError = null;
@@ -149,6 +189,7 @@ const pushTxnLog = async (type, data, retries = 3) => {
     if (result.status !== 401) break;
   }
 
+  pushStats.failed++;
   logger.error(
     `ONDC txn log push FAILED (${type}) [${lastError?.status || 'no-response'}]: ${lastError?.error}`,
     { txn: data?.context?.transaction_id }
@@ -291,6 +332,7 @@ const testAnalyticsPush = async () => {
 module.exports = {
   pushTxnLog,
   pushSyncTxnLogs,
+  takeLogPushStats,
   scrubPII,
   isLogPublisherConfigured,
   testAnalyticsPush,

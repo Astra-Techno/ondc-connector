@@ -20,7 +20,8 @@ const connectDB = async () => {
     return pool;
   } catch (error) {
     logger.error(`MySQL connection failed: ${error.message}`);
-    setTimeout(connectDB, 5000);
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    return connectDB();
   }
 };
 

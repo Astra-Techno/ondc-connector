@@ -72,6 +72,12 @@ const routes = [
     meta: { requiresAuth: true, title: 'IGM Workflow Logs' },
   },
   {
+    path: '/cottkart',
+    name: 'CottKart',
+    component: () => import('../views/CottKart.vue'),
+    meta: { requiresAuth: true, title: 'CottKart' },
+  },
+  {
     path: '/sync-logs',
     name: 'SyncLogs',
     component: () => import('../views/SyncLogs.vue'),
@@ -88,12 +94,6 @@ const routes = [
     name: 'Settings',
     component: () => import('../views/Settings.vue'),
     meta: { requiresAuth: true, title: 'Settings' },
-  },
-  {
-    path: '/admin',
-    name: 'Admin',
-    component: () => import('../views/Admin.vue'),
-    meta: { requiresAuth: true, requiresAdmin: true, title: 'Admin' },
   },
 ]
 
@@ -117,11 +117,6 @@ router.beforeEach((to, from, next) => {
 
   if (to.meta.requiresAuth && !apiKey) {
     return next({ name: 'Login', query: { redirect: to.fullPath } })
-  }
-
-  if (to.meta.requiresAdmin) {
-    const isAdmin = localStorage.getItem('ondc_is_admin') === 'true'
-    if (!isAdmin) return next({ name: 'Dashboard' })
   }
 
   next()

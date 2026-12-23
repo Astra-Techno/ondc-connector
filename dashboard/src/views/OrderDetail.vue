@@ -1,19 +1,22 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { get, put } from '@/utils/api'
+import { get, post, put } from '@/utils/api'
 import { useToast } from '@/stores/toast'
-import { ArrowLeft, AlertCircle, Loader2, RefreshCw, Truck, Package, Copy, Check } from 'lucide-vue-next'
+import { ArrowLeft, AlertCircle, Loader2, RefreshCw, RotateCcw, Truck, Package, Copy, Check } from 'lucide-vue-next'
 
 const route = useRoute()
 const router = useRouter()
 const toast = useToast()
+const orderPath = encodeURIComponent(route.params.id)
 const loading = ref(true)
 const updating = ref(false)
 const err = ref(null)
 const order = ref(null)
 const newStatus = ref('')
-const trackingId = ref('')
+const events = ref([])
+const eventsError = ref(null)
+const retrying = ref(null)
 const timeline = ref([])
 const protocolLogs = ref([])
 const showLogs = ref(false)
@@ -22,6 +25,20 @@ const loadingTimeline = ref(false)
 const copied = ref(null)
 
 const statusOptions = ['confirmed', 'packed', 'shipped', 'delivered', 'cancelled']
+
+const callbackBadge = {
+  sent:    ['Buyer app told', 'bg-green-50 text-green-700'],
+  pending: ['Waiting to be sent', 'bg-yellow-50 text-yellow-700'],
+  nacked:  ['Refused by the buyer app', 'bg-red-50 text-red-600'],
+  failed:  ['Not delivered', 'bg-red-50 text-red-600'],
+}
+
+const confirmStates = {
+  validating:   'Checking with CottKart',
+  awaiting_ack: 'Waiting for the buyer app to accept',
+  accepted:     'Accepted by the buyer app',
+  failed:       'Not confirmed',
+}
 
 const statusBadge = {
   confirmed: 'bg-blue-100 text-blue-700',
@@ -58,7 +75,7 @@ const fulfillmentStateBadge = {
 async function fetchOrder() {
   loading.value = true
   err.value = null
-  const { data, error: e } = await get(`/orders/${route.params.id}`)
+  const { data, error: e } = await get(`/orders/${orderPath}`)
   if (e) { err.value = e }
   else {
     order.value = data
@@ -69,14 +86,29 @@ async function fetchOrder() {
 
 async function fetchTimeline() {
   loadingTimeline.value = true
-  const { data } = await get(`/orders/${route.params.id}/timeline`)
+  const { data } = await get(`/orders/${orderPath}/timeline`)
   timeline.value = data || []
   loadingTimeline.value = false
 }
 
+async function fetchEvents() {
+  const { data, error: e } = await get(`/orders/${orderPath}/events`)
+  events.value = data || []
+  eventsError.value = e
+}
+
+async function retryCallback(id) {
+  retrying.value = id
+  const { error: e } = await post(`/orders/${orderPath}/events/${id}/retry`)
+  if (e) toast.error(e)
+  else toast.success('The update will be sent again within seconds')
+  await fetchEvents()
+  retrying.value = null
+}
+
 async function fetchLogs() {
   if (protocolLogs.value.length) { showLogs.value = !showLogs.value; return }
-  const { data } = await get(`/orders/${route.params.id}/logs`)
+  const { data } = await get(`/orders/${orderPath}/logs`)
   protocolLogs.value = data || []
   showLogs.value = true
 }
@@ -87,14 +119,13 @@ function toggleLog(id) {
 
 async function updateStatus() {
   updating.value = true
-  const payload = { status: newStatus.value }
-  if (newStatus.value === 'shipped' && trackingId.value) payload.tracking_id = trackingId.value
-  const { error: e } = await put(`/orders/${route.params.id}/status`, payload)
+  const { error: e } = await put(`/orders/${orderPath}/status`, { status: newStatus.value })
   if (e) {
     toast.error('Failed to update status: ' + e)
   } else {
     toast.success('Order status updated')
     order.value.status = newStatus.value
+    fetchEvents()
   }
   updating.value = false
 }
@@ -116,6 +147,11 @@ function formatAddress(addr) {
   return [addr.name || addr.door, addr.building, addr.street || addr.locality, addr.city, addr.state, addr.area_code].filter(Boolean).join(', ')
 }
 
+// The link comes from outside: never put a javascript: address in a href
+function webUrl(url) {
+  return /^https?:\/\//i.test(url || '')
+}
+
 function formatCurrency(v) {
   return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(v || 0)
 }
@@ -133,6 +169,7 @@ function formatDateTime(d) {
 onMounted(() => {
   fetchOrder()
   fetchTimeline()
+  fetchEvents()
 })
 </script>
 
@@ -276,6 +313,52 @@ onMounted(() => {
         </div>
       </div>
 
+      <!-- Live order: confirmation and delivery -->
+      <div v-if="!order.is_test" class="rounded-xl bg-white p-5 shadow-sm ring-1 ring-gray-100 space-y-3">
+        <h2 class="font-semibold text-gray-800">CottKart &amp; Delivery</h2>
+        <div class="grid gap-3 text-sm sm:grid-cols-4">
+          <div><p class="text-gray-500">Confirmation</p><p class="text-gray-800">{{ confirmStates[order.confirm_state] || '—' }}</p></div>
+          <div><p class="text-gray-500">AWB</p><p class="break-all font-mono text-gray-800">{{ order.awb || '—' }}</p></div>
+          <div>
+            <p class="text-gray-500">Tracking</p>
+            <a v-if="webUrl(order.tracking_url)" :href="order.tracking_url" target="_blank" rel="noopener noreferrer" class="text-green-700 hover:underline">Open</a>
+            <p v-else class="text-gray-800">—</p>
+          </div>
+          <div>
+            <p class="text-gray-500">Invoice</p>
+            <a v-if="webUrl(order.invoice_url)" :href="order.invoice_url" target="_blank" rel="noopener noreferrer" class="text-green-700 hover:underline">Open</a>
+            <p v-else class="text-gray-800">—</p>
+          </div>
+        </div>
+        <p v-if="order.last_push_error" class="break-words rounded-lg bg-red-50 p-3 text-sm text-red-700">{{ order.last_push_error }}</p>
+      </div>
+
+      <!-- Status history -->
+      <div class="rounded-xl bg-white p-5 shadow-sm ring-1 ring-gray-100">
+        <div class="mb-4 flex items-center justify-between">
+          <h2 class="font-semibold text-gray-800">Status History</h2>
+          <button @click="fetchEvents" aria-label="Refresh status history" class="text-gray-400 hover:text-gray-600"><RefreshCw class="h-4 w-4" /></button>
+        </div>
+        <p v-if="eventsError" class="text-sm text-red-700">{{ eventsError }}</p>
+        <p v-else-if="!events.length" class="text-sm text-gray-400">No status changes yet</p>
+        <div v-for="e in events" :key="e.id" class="border-t border-gray-50 py-2 text-sm first:border-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-gray-400">{{ formatDateTime(e.created_at) }}</span>
+            <span class="font-medium text-gray-800">{{ e.from_status }} → {{ e.to_status }}</span>
+            <span class="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-500">by {{ e.source }}</span>
+            <span v-if="callbackBadge[e.callback]" :class="['rounded px-1.5 py-0.5 text-[10px] font-medium', callbackBadge[e.callback][1]]">
+              {{ callbackBadge[e.callback][0] }}<template v-if="e.callback_attempts > 1"> ({{ e.callback_attempts }} tries)</template>
+            </span>
+            <button v-if="e.can_retry" @click="retryCallback(e.id)" :disabled="retrying === e.id"
+              class="flex items-center gap-1 rounded-lg border border-gray-200 px-2 py-0.5 text-xs text-gray-600 hover:border-green-400 hover:text-green-600 disabled:opacity-50">
+              <RotateCcw class="h-3 w-3" /> Send again
+            </button>
+          </div>
+          <p v-if="e.detail" class="mt-0.5 break-words text-xs text-gray-500">{{ e.detail }}</p>
+          <p v-if="e.callback_error" class="mt-0.5 break-words text-xs text-red-600">{{ e.callback_error }}</p>
+        </div>
+      </div>
+
       <!-- Fulfillment Timeline -->
       <div class="rounded-xl bg-white p-5 shadow-sm ring-1 ring-gray-100">
         <h2 class="font-semibold text-gray-800 mb-4">Fulfillment Timeline</h2>
@@ -351,16 +434,13 @@ onMounted(() => {
       <!-- Status Update -->
       <div class="rounded-xl bg-white p-5 shadow-sm ring-1 ring-gray-100 space-y-4">
         <h2 class="font-semibold text-gray-800">Update Status</h2>
-        <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
+        <p v-if="!order.is_test" class="text-sm text-gray-500">This is a live order. Change its status in CottKart; it is updated here by itself.</p>
+        <div v-else class="flex flex-col gap-3 sm:flex-row sm:items-end">
           <div class="flex-1">
             <label class="mb-1 block text-xs font-medium text-gray-600">New Status</label>
             <select v-model="newStatus" class="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
               <option v-for="s in statusOptions" :key="s" :value="s" class="capitalize">{{ s }}</option>
             </select>
-          </div>
-          <div v-if="newStatus === 'shipped'" class="flex-1">
-            <label class="mb-1 block text-xs font-medium text-gray-600">Tracking ID</label>
-            <input v-model="trackingId" placeholder="Tracking ID" class="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-green-500" />
           </div>
           <button
             @click="updateStatus"

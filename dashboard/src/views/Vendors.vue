@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { get } from '@/utils/api'
+import EligibilityBadge from '@/components/EligibilityBadge.vue'
 import { Store, Search, Download, RefreshCw, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-vue-next'
 
 const router = useRouter()
@@ -11,6 +12,7 @@ const vendors = ref([])
 const total = ref(0)
 const search = ref('')
 const statusFilter = ref('')
+const eligibilityFilter = ref('')
 const page = ref(1)
 const perPage = 50
 let timer = null
@@ -20,6 +22,13 @@ const statusOptions = [
   { value: 'active', label: 'Active' },
   { value: 'pending', label: 'Pending' },
   { value: 'suspended', label: 'Suspended' },
+]
+
+const eligibilityOptions = [
+  { value: '', label: 'All' },
+  { value: 'ok', label: 'On ONDC' },
+  { value: 'excluded', label: 'Excluded' },
+  { value: 'unchecked', label: 'Not checked' },
 ]
 
 const statusBadge = {
@@ -35,9 +44,10 @@ async function fetchVendors() {
   error.value = null
   const { data, error: err } = await get('/vendors', {
     status: statusFilter.value || undefined,
+    validation_status: eligibilityFilter.value || undefined,
     search: search.value || undefined,
     page: page.value,
-    per_page: perPage,
+    limit: perPage,
   })
   if (err) { error.value = err }
   else {
@@ -48,9 +58,9 @@ async function fetchVendors() {
 }
 
 function exportCSV() {
-  const headers = ['Vendor ID', 'Business Name', 'GSTIN', 'City', 'Phone', 'ONDC Status']
-  const rows = vendors.value.map(v => [v.id, v.business_name, v.gstin, v.city, v.phone, v.ondc_status])
-  const csv = [headers, ...rows].map(r => r.join(',')).join('\n')
+  const headers = ['Vendor ID', 'Business Name', 'GSTIN', 'City', 'Phone', 'Status', 'ONDC', 'Problems']
+  const rows = vendors.value.map(v => [v.external_vendor_id, v.business_name, v.gstin, v.city, v.phone, v.status, v.validation_status || 'not checked', v.validation_errors?.join('; ')])
+  const csv = [headers, ...rows].map(r => r.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\n')
   const a = document.createElement('a')
   a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv)
   a.download = 'vendors.csv'
@@ -94,6 +104,9 @@ onUnmounted(() => clearInterval(timer))
       <select v-model="statusFilter" @change="onFilter" class="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
         <option v-for="opt in statusOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
       </select>
+      <select v-model="eligibilityFilter" @change="onFilter" aria-label="ONDC eligibility" class="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
+        <option v-for="opt in eligibilityOptions" :key="opt.value" :value="opt.value">ONDC: {{ opt.label }}</option>
+      </select>
     </div>
 
     <!-- Error -->
@@ -112,7 +125,8 @@ onUnmounted(() => clearInterval(timer))
               <th class="px-5 py-3 text-left font-medium">GSTIN</th>
               <th class="px-5 py-3 text-left font-medium">City</th>
               <th class="px-5 py-3 text-left font-medium">Phone</th>
-              <th class="px-5 py-3 text-left font-medium">ONDC Status</th>
+              <th class="px-5 py-3 text-left font-medium">Status</th>
+              <th class="px-5 py-3 text-left font-medium">ONDC</th>
               <th class="px-5 py-3 text-left font-medium">Actions</th>
             </tr>
           </thead>
@@ -120,7 +134,7 @@ onUnmounted(() => clearInterval(timer))
             <!-- Skeleton -->
             <template v-if="loading">
               <tr v-for="i in 8" :key="i">
-                <td v-for="j in 7" :key="j" class="px-5 py-3">
+                <td v-for="j in 8" :key="j" class="px-5 py-3">
                   <div class="h-4 w-24 animate-pulse rounded bg-gray-100" />
                 </td>
               </tr>
@@ -129,18 +143,24 @@ onUnmounted(() => clearInterval(timer))
             <!-- Data -->
             <template v-else-if="vendors.length">
               <tr v-for="v in vendors" :key="v.id" class="hover:bg-gray-50/50">
-                <td class="px-5 py-3 font-mono text-xs text-gray-500">{{ v.id }}</td>
+                <td class="px-5 py-3 font-mono text-xs text-gray-500">{{ v.external_vendor_id }}</td>
                 <td class="px-5 py-3 font-medium text-gray-900">{{ v.business_name }}</td>
                 <td class="px-5 py-3 font-mono text-xs text-gray-600">{{ v.gstin || '—' }}</td>
                 <td class="px-5 py-3 text-gray-600">{{ v.city || '—' }}</td>
                 <td class="px-5 py-3 text-gray-600">{{ v.phone || '—' }}</td>
                 <td class="px-5 py-3">
-                  <span :class="['rounded-full px-2 py-0.5 text-xs font-medium capitalize', statusBadge[v.ondc_status] || 'bg-gray-100 text-gray-500']">
-                    {{ v.ondc_status || 'unknown' }}
+                  <span :class="['rounded-full px-2 py-0.5 text-xs font-medium capitalize', statusBadge[v.status] || 'bg-gray-100 text-gray-500']">
+                    {{ v.status || 'unknown' }}
                   </span>
                 </td>
                 <td class="px-5 py-3">
-                  <button @click="router.push(`/vendors/${v.id}`)" class="rounded-lg border border-gray-200 px-3 py-1 text-xs text-gray-600 hover:border-green-400 hover:text-green-600">
+                  <EligibilityBadge :status="v.validation_status" />
+                  <ul v-if="v.validation_errors?.length" class="mt-1 list-inside list-disc text-xs text-red-600">
+                    <li v-for="e in v.validation_errors" :key="e">{{ e }}</li>
+                  </ul>
+                </td>
+                <td class="px-5 py-3">
+                  <button @click="router.push(`/vendors/${encodeURIComponent(v.external_vendor_id)}`)" class="rounded-lg border border-gray-200 px-3 py-1 text-xs text-gray-600 hover:border-green-400 hover:text-green-600">
                     View
                   </button>
                 </td>
@@ -149,7 +169,7 @@ onUnmounted(() => clearInterval(timer))
 
             <!-- Empty -->
             <tr v-else>
-              <td colspan="7" class="px-5 py-16 text-center">
+              <td colspan="8" class="px-5 py-16 text-center">
                 <Store class="mx-auto mb-3 h-10 w-10 text-gray-200" />
                 <p class="text-sm text-gray-400">No vendors found</p>
               </td>

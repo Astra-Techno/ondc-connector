@@ -36,13 +36,18 @@ export const useAuthStore = defineStore('auth', {
       }
     },
 
+    // The key was replaced: stay logged in with the new one
+    useKey(apiKey) {
+      localStorage.setItem(API_KEY_STORAGE, apiKey)
+      this.apiKey = apiKey
+    },
+
     logout() {
       this.apiKey = null
       this.tenant = null
       this.isAuthenticated = false
       this.error = null
       localStorage.removeItem(API_KEY_STORAGE)
-      localStorage.removeItem('ondc_is_admin')
     },
 
     async fetchTenantInfo() {
@@ -53,7 +58,6 @@ export const useAuthStore = defineStore('auth', {
         const data = res.data?.data ?? res.data
         if (!data) return false
         this.tenant = data
-        localStorage.setItem('ondc_is_admin', String(data?.role === 'admin'))
         return true
       } catch {
         return false
