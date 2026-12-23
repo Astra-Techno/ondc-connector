@@ -226,7 +226,13 @@ registerOutbox('complaint_message', {
       "SELECT 1 FROM cottkart_outbox WHERE tenant_id = ? AND kind = 'complaint_message' AND ondc_ref = ? AND id < ? AND status IN ('pending', 'processing') LIMIT 1",
       [job.tenant_id, job.ondc_ref, job.id]);
     if (earlier) throw new Error('an earlier message has not arrived yet');
-    return client.call('B8', { params: { id: row.id }, body: job.payload });
+    let body = job.payload;
+    if (client.contract === '2.1' && ['CLOSED', 'ESCALATED'].includes(body.action)) {
+      // 2.1 closes or escalates by sending the first complaint again
+      const [[first]] = await pool.query("SELECT payload FROM cottkart_outbox WHERE tenant_id = ? AND kind = 'complaint' AND ondc_ref = ? ORDER BY id LIMIT 1", [job.tenant_id, job.ondc_ref]);
+      body = { ...body, complaint: typeof first?.payload === 'string' ? JSON.parse(first.payload) : first?.payload };
+    }
+    return client.call('B8', { params: { id: row.id }, body });
   },
 });
 

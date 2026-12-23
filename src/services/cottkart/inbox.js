@@ -4,6 +4,7 @@ const { decrypt } = require('../../utils/secretBox');
 const { handlerFor, RETRY_MINUTES } = require('./events');
 const { retryCallbacks } = require('../ondc/orderEvents');
 const logger = require('../../utils/logger');
+const { toEvents } = require('./contract21');
 require('./handlers');
 
 // Webhooks from CottKart (docs/CONNECTOR_TASK_PLAN.md §4): receiveWebhook stores an event, runInbox handles it later.
@@ -42,9 +43,9 @@ const receiveWebhook = async (req, res) => {
   const refuse = () => res.status(401).json({ error: 'Unauthorized' });
   try {
     const [[tenant]] = await pool.query(
-      `SELECT t.id, c.cottkart_webhook_secret_enc AS secret_enc
+      `SELECT t.id, c.cottkart_webhook_secret_enc AS secret_enc, c.cottkart_contract AS contract
        FROM tenants t JOIN tenant_ondc_config c ON c.tenant_id = t.id AND c.is_active = 1
-       WHERE t.slug = ? AND t.status = 'active' LIMIT 1`, [req.get('X-Tenant-Key') || '']);
+       WHERE t.slug = ? AND t.status = 'active' LIMIT 1`, [req.get('X-Tenant-Key') || req.get('X-Client-Code') || '']);
     let secret = null;
     try {
       if (tenant?.secret_enc) secret = decrypt(tenant.secret_enc);
@@ -69,23 +70,29 @@ const receiveWebhook = async (req, res) => {
     // Id and name come from the signed body; the headers that repeat them are not covered by the signature
     const { event_id, event, data } = req.body || {};
     const text = (value, max) => typeof value === 'string' && value.trim() !== '' && value.length <= max;
-    if (!text(event_id, 100) || !text(event, 60) || !data || typeof data !== 'object' || Array.isArray(data)) {
+    // 191: a 2.1 id can get a suffix (":invoice") and still fit the 200-character column
+    if (!text(event_id, tenant.contract === '2.1' ? 191 : 100) || !text(event, 60) || !data || typeof data !== 'object' || Array.isArray(data)) {
       return res.status(400).json({ error: 'event_id, event and data are required' });
     }
-    const [entityType, entityId] = entityOf(event, data);
-    if (req.rawBody.length > MAX_BODY || entityId?.length > 255) return res.status(413).json({ error: 'Too large' });
+    if (req.rawBody.length > MAX_BODY) return res.status(413).json({ error: 'Too large' });
 
-    const changedAt = toDate(req.body.entity_updated_at || req.body.occurred_at);
-    try {
-      await pool.query(
-        `INSERT INTO cottkart_events (tenant_id, event_id, event, entity_type, entity_id, entity_updated_at, payload)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [tenant.id, event_id, event, entityType, entityId, changedAt, JSON.stringify(req.body)]);
-    } catch (e) {
-      if (e.code === 'ER_DUP_ENTRY') return res.json({ duplicate: true });
-      throw e;
+    // A 2.1 event becomes one or more of ours; each is stored on its own
+    let stored = 0;
+    for (const body of tenant.contract === '2.1' ? toEvents(req.body) : [req.body]) {
+      const [entityType, entityId] = entityOf(body.event, body.data);
+      if (entityId?.length > 255) return res.status(413).json({ error: 'Too large' });
+      const changedAt = toDate(body.entity_updated_at || body.occurred_at);
+      try {
+        await pool.query(
+          `INSERT INTO cottkart_events (tenant_id, event_id, event, entity_type, entity_id, entity_updated_at, payload)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [tenant.id, body.event_id, body.event, entityType, entityId, changedAt, JSON.stringify(body)]);
+        stored++;
+      } catch (e) {
+        if (e.code !== 'ER_DUP_ENTRY') throw e;
+      }
     }
-    return res.json({ received: true });
+    return res.json(stored ? { received: true } : { duplicate: true });
   } catch (e) {
     logger.error(`CottKart webhook not stored: ${e.message}`);
     return res.status(503).json({ error: 'Try again later' }); // CottKart sends it again

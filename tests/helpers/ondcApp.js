@@ -28,7 +28,7 @@ const startApp = () => {
 const seed = async () => {
   await resetDb(pool);
   await runMigrations();
-  await pool.query("INSERT INTO tenants (id, name, slug, status) VALUES (1, 'T', 't', 'active')");
+  await pool.query("INSERT INTO tenants (id, name, slug, status, ondc_live) VALUES (1, 'T', 't', 'active', 1)");
   await pool.query("INSERT INTO tenant_ondc_config (tenant_id, subscriber_id, subscriber_url, unique_key_id, signing_public_key, signing_private_key, encryption_public_key, encryption_private_key, is_active) VALUES (1, 'seller.example', 'https://seller.example', 'k0', '', '', '', '', 1)");
   // Vendor row id 5 and the CottKart vendor called "5" are different shops
   await pool.query(`INSERT INTO vendors (id, tenant_id, external_vendor_id, business_name, status) VALUES
@@ -57,7 +57,7 @@ const reset = ({ keepAnswer = false } = {}) => { sent.length = 0; if (!keepAnswe
 
 // Points tenant 1 at a fake CottKart (tests/fixtures/fakeCottkart.js)
 const linkCottkart = fake => require('../../scripts/set-cottkart-config').setConfig('t',
-  { baseUrl: fake.baseUrl, apiKey: fake.apiKey, secret: fake.secret,
+  { baseUrl: fake.baseUrl, apiKey: fake.apiKey, secret: fake.secret, contract: fake.contract || '2',
     bank: '{"beneficiary_name":"Test","account_no":"111","ifsc":"TEST0000001","bank_name":"Test Bank","branch_name":"Main"}' });
 
 module.exports = { linkCottkart, pool, sent, startApp, seed, context, order, call, settle, reset,

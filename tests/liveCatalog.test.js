@@ -98,6 +98,19 @@ test('each variant is an item of its own, in the variant_group of its product', 
   assert.deepEqual(p.categories[0].tags.slice(1).map(t => t.list[0].value), ['item.quantity.unitized.measure', 'item.tags.attribute.pack_type']);
 });
 
+test('a store switched off for ONDC sends no catalog to live buyer apps', { skip }, async () => {
+  await d.addProduct(await d.addVendor({ external_vendor_id: '21' }), { external_product_id: 'P21' });
+  await h.pool.query('UPDATE tenants SET ondc_live = 0 WHERE id = 1');
+  try {
+    await search();
+    assert.equal(h.sent.length, 0);
+  } finally {
+    await h.pool.query('UPDATE tenants SET ondc_live = 1 WHERE id = 1');
+  }
+  await search();
+  assert.equal(h.sent.length, 1);
+});
+
 test('one on_search per vendor, every item in it, each logged as a transaction', { skip }, async () => {
   for (const id of ['21', '22', '23']) {
     const vendor = await d.addVendor({ external_vendor_id: id });

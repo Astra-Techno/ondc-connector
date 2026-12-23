@@ -32,11 +32,29 @@ const changes = computed(() => {
   return { ...Object.fromEntries(changed.map(({ key }) => [key, form.value[key].trim()])), ...(clear.value ? { ALERT_WEBHOOK_URL: '' } : {}) }
 })
 
+const tenants = ref([])
+
 async function open() {
   busy.value = true
   const { data, error: err } = await get('/config', undefined, { headers: headers() })
   error.value = err
-  if (data) show(data)
+  if (data) {
+    show(data)
+    tenants.value = (await get('/config/tenants', undefined, { headers: headers() })).data || []
+  }
+  busy.value = false
+}
+
+async function switchLive(tenant) {
+  const on = !tenant.ondc_live
+  if (on && !confirm(`Show ${tenant.name}'s products to live ONDC buyer apps and take real orders?`)) return
+  busy.value = true
+  const { data, error: err } = await put(`/config/tenants/${tenant.id}`, { ondc_live: on }, { headers: headers() })
+  error.value = err
+  if (data) {
+    tenant.ondc_live = data.ondc_live
+    toast.success(`${tenant.name} is ${on ? 'live on' : 'off'} ONDC`)
+  }
   busy.value = false
 }
 
@@ -87,5 +105,18 @@ const button = 'rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-whit
       <p class="text-sm text-gray-600">Encryption key: {{ saved.APP_ENC_KEY.is_set ? 'set' : 'not set' }}. It can't be changed here, because CottKart's stored key and bank details could then no longer be read.</p>
       <button :disabled="busy || !Object.keys(changes).length" :class="button">Save</button>
     </form>
+
+    <div v-if="saved" class="space-y-2 border-t border-gray-100 pt-4">
+      <h3 class="text-sm font-semibold text-gray-800">Live on ONDC</h3>
+      <p class="text-xs text-gray-500">Off: the store syncs with CottKart, but buyer apps don't see its products and new orders are refused. Orders already placed and certification tests still work.</p>
+      <div v-for="t in tenants" :key="t.id" class="flex items-center justify-between rounded-lg border border-gray-100 px-3 py-2">
+        <span class="text-sm text-gray-700">{{ t.name }} <span class="text-xs text-gray-400">({{ t.slug }}{{ t.status === 'active' ? '' : `, ${t.status}` }})</span></span>
+        <button type="button" role="switch" :aria-checked="t.ondc_live" :aria-label="`${t.name} live on ONDC`" :disabled="busy" @click="switchLive(t)"
+          :class="['rounded-full px-3 py-1 text-xs font-semibold disabled:opacity-60', t.ondc_live ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-600']">
+          {{ t.ondc_live ? 'On' : 'Off' }}
+        </button>
+      </div>
+      <p v-if="!tenants.length" class="text-sm text-gray-500">No tenants yet.</p>
+    </div>
   </div>
 </template>

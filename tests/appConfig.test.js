@@ -72,3 +72,28 @@ test('dashboard: only with the admin token; secrets are never sent back; changes
   await call({ ALERT_WEBHOOK_URL: '', ONDC_SIGNATURE_MODE: '' });
   assert.deepEqual([process.env.ALERT_WEBHOOK_URL, process.env.ONDC_SIGNATURE_MODE], [undefined, undefined]);
 });
+
+test('the admin switches a store on and off for live ONDC; a tenant key is not enough', { skip }, async t => {
+  const server = require('../server').listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(r => server.once('listening', r));
+  await loadAppConfig();
+  await pool.query("INSERT INTO tenants (id, name, slug, status) VALUES (7, 'Shop', 'shop', 'active')");
+  const call = async (path, body, token = process.env.ADMIN_TOKEN) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/config/tenants${path}`, { method: body ? 'PUT' : 'GET', body: body && JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Admin-Token': token } : {}) } });
+    return { status: res.status, answer: await res.json() };
+  };
+  const live = async () => (await pool.query('SELECT ondc_live FROM tenants WHERE id = 7'))[0][0].ondc_live;
+
+  assert.equal(await live(), 0); // off until switched on
+  assert.deepEqual([(await call('', null, null)).status, (await call('/7', { ondc_live: true }, 'wrong')).status], [401, 401]);
+  assert.equal(await live(), 0);
+  assert.deepEqual((await call('')).answer.data.find(r => r.id === 7), { id: 7, name: 'Shop', slug: 'shop', status: 'active', ondc_live: false });
+  for (const bad of [{}, { ondc_live: 1 }, { ondc_live: 'true' }]) assert.equal((await call('/7', bad)).status, 400);
+  assert.equal((await call('/999', { ondc_live: true })).status, 404);
+  assert.equal((await call('/7', { ondc_live: true })).status, 200);
+  assert.equal(await live(), 1);
+  await call('/7', { ondc_live: false });
+  assert.equal(await live(), 0);
+});

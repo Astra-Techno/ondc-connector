@@ -24,7 +24,7 @@ const quoteAnswer = (over = {}) => ({ body: { quote_id: 'q1', serviceable: true,
 const line = (quote, type) => quote.breakup.filter(b => b['@ondc/org/title_type'] === type);
 // Runs fn with one column changed
 const withColumn = async (table, column, value, fn) => {
-  const where = table === 'vendors' ? 'id = 1' : 'tenant_id = 1';
+  const where = ['vendors', 'tenants'].includes(table) ? 'id = 1' : 'tenant_id = 1';
   const [[{ old }]] = await h.pool.query(`SELECT ${column} AS old FROM ${table} WHERE ${where}`);
   await h.pool.query(`UPDATE ${table} SET ${column} = ? WHERE ${where}`, [value]);
   try { await fn(); } finally { await h.pool.query(`UPDATE ${table} SET ${column} = ? WHERE ${where}`, [old]); }
@@ -43,6 +43,13 @@ test("the quote is CottKart's, at /select and /init", { skip }, async () => {
   }
   assert.deepEqual(calls(fake, 'B1')[0].body, { ondc_transaction_id: 'txn-1', vendor_id: '5', items: [{ product_id: '5', variant_id: null, qty: 2 }],
     delivery: { pincode: '600001', gps: '13.08,80.27' }, payment_type: 'prepaid' });
+});
+
+test('a store switched off for ONDC takes no new order: 30001, CottKart not asked', { skip }, async () => {
+  await withColumn('tenants', 'ondc_live', 0, async () => {
+    for (const asked of [select, init]) assert.equal((await asked()).error.code, '30001');
+  });
+  assert.equal(calls(fake, 'B1').length, 0);
 });
 
 test('a total that is not the sum of its lines is never sent: 31001', { skip }, async () => {

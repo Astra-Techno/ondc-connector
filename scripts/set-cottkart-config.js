@@ -8,15 +8,17 @@ const { pool } = require('../src/config/database');
 const { loadAppConfig } = require('../src/config/appConfig');
 const { encrypt } = require('../src/utils/secretBox');
 
-const setConfig = async (slug, { baseUrl, apiKey, secret, bank }) => {
+// contract: '2.1' (the real CottKart API) or '2' (our own older draft, spoken by the test fake)
+const setConfig = async (slug, { baseUrl, apiKey, secret, bank, contract = '2.1' }) => {
   for (const [name, value] of Object.entries({ slug, baseUrl, apiKey, secret })) if (!value) throw new Error(`${name} is missing`);
+  if (!['2', '2.1'].includes(contract)) throw new Error(`contract must be 2 or 2.1, not ${contract}`);
   if (bank) bank = JSON.stringify(JSON.parse(bank));
   const [result] = await pool.query(
     `UPDATE tenant_ondc_config c JOIN tenants t ON t.id = c.tenant_id
      SET c.cottkart_base_url = ?, c.cottkart_api_key_enc = ?, c.cottkart_webhook_secret_enc = ?,
-         c.settlement_bank_json_enc = COALESCE(?, c.settlement_bank_json_enc)
+         c.settlement_bank_json_enc = COALESCE(?, c.settlement_bank_json_enc), c.cottkart_contract = ?
      WHERE t.slug = ? AND c.is_active = 1`,
-    [baseUrl, encrypt(apiKey), encrypt(secret), bank ? encrypt(bank) : null, slug]);
+    [baseUrl, encrypt(apiKey), encrypt(secret), bank ? encrypt(bank) : null, contract, slug]);
   if (!result.affectedRows) throw new Error(`no active ONDC config for tenant "${slug}"`);
 };
 

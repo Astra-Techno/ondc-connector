@@ -62,7 +62,7 @@ export SETTLEMENT_BANK_JSON='{"beneficiary_name":"","account_no":"","ifsc":"","b
 node -r dotenv/config scripts/set-cottkart-config.js <tenant slug>
 ```
 
-The tenant needs an active row in `tenant_ondc_config`. Fill in all five bank fields: buyer apps pay to this account, and without it /init is refused. The values are stored encrypted. The tenant slug is also the `X-Tenant-Key` of CottKart's webhooks.
+The tenant needs an active row in `tenant_ondc_config`. Fill in all five bank fields: buyer apps pay to this account, and without it /init is refused. The values are stored encrypted. The tenant slug is also the `X-Tenant-Key` of CottKart's webhooks; CottKart 2.1 sends it as `X-Client-Code` (its `ondc_client_code` setting, by default the first part of its host name: `cottkart`), so the slug must match. The base URL ends in `/api/ondc/v1`. A store speaks CottKart API 2.1 (`tenant_ondc_config.cottkart_contract`, the default); `2` is only for the test fake.
 
 **First sync.** The first run of each job is a full one: vendors within 30 minutes, then products, then stock. To start now, use the sync button on the dashboard's CottKart page. Then check:
 
@@ -77,6 +77,8 @@ SELECT business_name, validation_errors FROM vendors WHERE validation_status = '
 - The counts match CottKart's.
 - `excluded` items stay off ONDC; `validation_errors` says why.
 - `/health` shows `cottkart: ok` and both backlogs near 0.
+
+**Going live.** Every store starts off for ONDC (`tenants.ondc_live = 0`): it syncs with CottKart and gets webhooks, but live buyer apps don't see its products and new orders are refused. Certification runs are not affected. When the checks above and the CottKart tests pass, switch the store on in the dashboard: Settings → App Settings → Live on ONDC.
 
 ## 4. Afterwards
 

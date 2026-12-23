@@ -4,6 +4,7 @@ const { pool } = require('../../config/database');
 const { decrypt } = require('../../utils/secretBox');
 const { SELLER, makeError } = require('../../utils/ondcErrors');
 const logger = require('../../utils/logger');
+const contract21 = require('./contract21');
 
 // The calls of docs/CONNECTOR_TASK_PLAN.md §3. ":x" is filled from params.
 const CALLS = {
@@ -32,7 +33,7 @@ const sign = (secret, text) => crypto.createHmac('sha256', secret).update(text).
 // One client per tenant. Throws CottkartError NOT_CONFIGURED when the tenant has no CottKart settings.
 const cottkartClient = async tenantId => {
   const [[config]] = await pool.query(
-    `SELECT cottkart_base_url, cottkart_api_key_enc, cottkart_webhook_secret_enc
+    `SELECT cottkart_base_url, cottkart_api_key_enc, cottkart_webhook_secret_enc, cottkart_contract
      FROM tenant_ondc_config WHERE tenant_id = ? AND is_active = 1 LIMIT 1`, [tenantId]);
   if (!config?.cottkart_base_url || !config.cottkart_api_key_enc || !config.cottkart_webhook_secret_enc) {
     throw new CottkartError('client', 'NOT_CONFIGURED', `tenant ${tenantId} has no CottKart settings`);
@@ -40,6 +41,7 @@ const cottkartClient = async tenantId => {
   const apiKey = decrypt(config.cottkart_api_key_enc);
   const secret = decrypt(config.cottkart_webhook_secret_enc);
   const base = new URL(config.cottkart_base_url.replace(/\/$/, ''));
+  const contract = config.cottkart_contract;
 
   const once = async (name, method, path, raw) => {
     const timestamp = String(Math.floor(Date.now() / 1000));
@@ -68,23 +70,36 @@ const cottkartClient = async tenantId => {
     }
   };
 
-  return {
-    // call('A3', { query: { page: 1 } }) | call('B5', { params: { id }, body }). Returns the JSON answer.
-    async call(name, { params = {}, query = {}, body } = {}) {
-      const [method, template] = CALLS[name];
-      const search = new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== null)).toString();
-      const path = base.pathname.replace(/\/$/, '') + template.replace(/:(\w+)/g, (_, k) => encodeURIComponent(params[k])) + (search ? `?${search}` : '');
-      const raw = body === undefined ? '' : JSON.stringify(body);
-      // B calls run while the buyer app waits, or from the outbox, which does its own retrying
-      const attempts = name.startsWith('A') ? 3 : 1;
-      for (let attempt = 1; ; attempt++) {
-        try {
-          return await once(name, method, path, raw);
-        } catch (e) {
-          if (!e.retryable || attempt >= attempts) throw e;
-          await new Promise(r => setTimeout(r, 500 * 2 ** attempt));
-        }
+  const send = async (name, method, template, { params = {}, query = {}, body } = {}) => {
+    const search = new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== null)).toString();
+    const path = base.pathname.replace(/\/$/, '') + template.replace(/:(\w+)/g, (_, k) => encodeURIComponent(params[k])) + (search ? `?${search}` : '');
+    const raw = body === undefined ? '' : JSON.stringify(body);
+    // B calls run while the buyer app waits, or from the outbox, which does its own retrying
+    const attempts = name.startsWith('A') ? 3 : 1;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await once(name, method, path, raw);
+      } catch (e) {
+        if (!e.retryable || attempt >= attempts) throw e;
+        await new Promise(r => setTimeout(r, 500 * 2 ** attempt));
       }
+    }
+  };
+
+  return {
+    contract,
+    // call('A3', { query: { page: 1 } }) | call('B5', { params: { id }, body }). Returns the JSON answer.
+    async call(name, args = {}) {
+      if (contract !== '2.1') return send(name, ...CALLS[name], args);
+      let res;
+      try {
+        for (const r of contract21.requests(name, args)) res = await send(name, r.method, r.path, r);
+      } catch (e) {
+        const answer = e instanceof CottkartError && contract21.failure(name, e);
+        if (answer) return answer;
+        throw e;
+      }
+      return contract21.answer(name, res, args);
     },
   };
 };

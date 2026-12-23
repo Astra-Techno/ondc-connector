@@ -966,7 +966,8 @@ const searchLive = async (req, res) => {
   const inc = message?.intent?.tags?.find(t => t.code === 'catalog_inc');
   let tenants = [];
   try {
-    if (!context.domain || context.domain === 'ONDC:RET10') tenants = await getActiveTenants();
+    // Only stores switched on for ONDC (tenants.ondc_live) show their catalog to live buyer apps
+    if (!context.domain || context.domain === 'ONDC:RET10') tenants = (await getActiveTenants()).filter(t => t.ondc_live);
     const payment = message?.intent?.payment;
     const willing = tenants.filter(tenant => searchFeeAccepted(payment, tenant));
     if (tenants.length && !willing.length) {
@@ -4381,7 +4382,7 @@ const triggerPushOnSearch = async (req, res) => {
     };
 
     for (const tenant of tenants) {
-      if (!isCertificationContext(context)) { await sendFullCatalog(tenant, context); continue; }
+      if (!isCertificationContext(context)) { if (tenant.ondc_live) await sendFullCatalog(tenant, context); continue; }
       const ondcConfig = resolveOndcConfig(tenant);
       const catalog    = await buildCatalog(tenant.id, ondcConfig, context.city);
       if (!catalog) continue;

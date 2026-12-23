@@ -38,8 +38,9 @@ const itemError = (code, ids) => makeError(code, JSON.stringify(ids.map(id => ({
 
 // The vendor and items of an order, from our own database → { vendor, lines } or { vendor, error }
 const checkOrder = async (tenantId, order) => {
-  const [[row]] = await pool.query('SELECT * FROM vendors WHERE tenant_id = ? AND external_vendor_id = ?',
-    [tenantId, String(order.provider?.id ?? '')]);
+  // A store not switched on for ONDC (tenants.ondc_live) takes no new orders
+  const [[row]] = await pool.query(`SELECT v.* FROM vendors v JOIN tenants t ON t.id = v.tenant_id AND t.ondc_live = 1
+    WHERE v.tenant_id = ? AND v.external_vendor_id = ?`, [tenantId, String(order.provider?.id ?? '')]);
   const vendor = liveVendor(row) || null;
   if (vendor?.status !== 'active' || vendor.validation_status === 'excluded') return { vendor, error: makeError(SELLER.PROVIDER_NOT_FOUND) };
 

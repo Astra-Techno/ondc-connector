@@ -188,7 +188,7 @@ const runIncrementalPush = async ({ everyChange }) => {
         `SELECT s.*, UNIX_TIMESTAMP(s.last_pushed_at) AS from_seconds,
                 oc.subscriber_id, oc.subscriber_url, oc.signing_private_key, oc.unique_key_id
          FROM catalog_subscriptions s
-         JOIN tenants t ON t.id = s.tenant_id AND t.status = 'active'
+         JOIN tenants t ON t.id = s.tenant_id AND t.status = 'active' AND t.ondc_live = 1
          JOIN tenant_ondc_config oc ON oc.tenant_id = s.tenant_id AND oc.is_active = 1
          WHERE s.is_active = 1`
       );
