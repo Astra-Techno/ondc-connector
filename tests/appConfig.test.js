@@ -97,3 +97,45 @@ test('the admin switches a store on and off for live ONDC; a tenant key is not e
   await call('/7', { ondc_live: false });
   assert.equal(await live(), 0);
 });
+
+test('the admin sets and changes a store\'s CottKart connection; secrets never come back; a bad key is reported', { skip }, async t => {
+  const { startFakeCottkart } = require('./fixtures/fakeCottkart');
+  const fake = await startFakeCottkart({ apiKey: 'ck_live_good1234', secret: 'whsec_good' });
+  const server = require('../server').listen(0, '127.0.0.1');
+  t.after(async () => { server.close(); await fake.close(); });
+  await new Promise(r => server.once('listening', r));
+  await loadAppConfig();
+  await pool.query("INSERT INTO tenants (id, name, slug, status) VALUES (8, 'Kart', 'kart', 'active')");
+  await pool.query(`INSERT INTO tenant_ondc_config (tenant_id, subscriber_id, subscriber_url, unique_key_id, signing_public_key, signing_private_key,
+    encryption_public_key, encryption_private_key, is_active, cottkart_contract) VALUES (8, 'k.example', 'https://k.example', 'k0', '', '', '', '', 1, '2')`);
+  const call = async (body, token = process.env.ADMIN_TOKEN, id = 8) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/config/tenants/${id}/cottkart`, { method: body ? 'PUT' : 'GET', body: body && JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Admin-Token': token } : {}) } });
+    const answer = await res.json();
+    return { status: res.status, data: answer.data, text: JSON.stringify(answer) };
+  };
+  const stored = async () => (await pool.query('SELECT cottkart_base_url u, cottkart_api_key_enc k, cottkart_webhook_secret_enc s FROM tenant_ondc_config WHERE tenant_id = 8'))[0][0];
+
+  assert.deepEqual([(await call(null, null)).status, (await call({ base_url: fake.baseUrl }, 'wrong')).status, (await call(null, undefined, 999)).status], [401, 401, 404]);
+  assert.deepEqual((await call()).data, { base_url: null, contract: '2', api_key_set: false, api_key_end: null, secret_set: false });
+  const before = await stored();
+  for (const bad of [{}, { base_url: 'http://www.cottkart.com/api' }, { base_url: 'https://u:p@cottkart.com' }, { base_url: 'nope' },
+    { base_url: fake.baseUrl, api_key: 'ck_live_x' }, // first time needs the secret too
+    { base_url: fake.baseUrl, api_key: 'live_x', secret: 's' }, { base_url: fake.baseUrl, api_key: 'ck_live x', secret: 's' },
+    { base_url: fake.baseUrl, api_key: 5, secret: 's' }, { base_url: fake.baseUrl, api_key: 'ck_live_x', secret: 'a b' }]) assert.equal((await call(bad)).status, 400, JSON.stringify(bad));
+  assert.deepEqual(await stored(), before);
+
+  const first = await call({ base_url: ` ${fake.baseUrl}/ `, api_key: ' ck_live_good1234 ', secret: 'whsec_good' });
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.data, { base_url: fake.baseUrl, contract: '2', api_key_set: true, api_key_end: '1234', secret_set: true, check: 'ok' });
+  assert.ok(!first.text.includes('ck_live_good') && !first.text.includes('whsec_good'));
+  const row = await stored();
+  assert.deepEqual([decrypt(row.k), decrypt(row.s)], ['ck_live_good1234', 'whsec_good']);
+
+  // Empty key and secret keep the stored ones; a wrong key is saved but reported
+  assert.equal((await call({ base_url: fake.baseUrl, api_key: '', secret: '' })).data.check, 'ok');
+  assert.deepEqual(await stored(), row);
+  const wrong = await call({ base_url: fake.baseUrl, api_key: 'ck_live_wrong999' });
+  assert.deepEqual([wrong.status, wrong.data.check, wrong.data.api_key_end], [200, 'BAD_SIGNATURE', 'g999']);
+  assert.equal(decrypt((await stored()).s), 'whsec_good');
+});
