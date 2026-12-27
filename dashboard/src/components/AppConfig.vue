@@ -33,6 +33,35 @@ const changes = computed(() => {
 })
 
 const tenants = ref([])
+const links = ref({}) // tenant id → { base_url, api_key_set, api_key_end, secret_set } or null (no ONDC config)
+const linkForm = ref({}) // tenant id → { base_url, api_key, secret }
+const CHECK = {
+  ok: 'Connected: CottKart answered.',
+  UNAUTHORIZED: 'CottKart refused the API key. Check the key and the secret.',
+  HTTP_401: 'CottKart refused the API key. Check the key and the secret.',
+  BAD_SIGNATURE: 'CottKart refused the API key. Check the key and the secret.',
+  TIMEOUT: 'CottKart did not answer within 5 seconds.',
+}
+
+async function loadLink(id) {
+  const { data } = await get(`/config/tenants/${id}/cottkart`, undefined, { headers: headers() })
+  links.value[id] = data || null
+  linkForm.value[id] = { base_url: data?.base_url || 'https://www.cottkart.com/api/ondc/v1', api_key: '', secret: '' }
+}
+
+async function saveLink(t) {
+  busy.value = true
+  const { data, error: err } = await put(`/config/tenants/${t.id}/cottkart`, linkForm.value[t.id], { headers: headers() })
+  error.value = err
+  if (data) {
+    const { check, ...link } = data
+    links.value[t.id] = link
+    linkForm.value[t.id] = { base_url: link.base_url, api_key: '', secret: '' }
+    const text = CHECK[check] || `Saved, but CottKart could not be reached (${check}).`
+    check === 'ok' ? toast.success(`${t.name}: ${text}`) : toast.error(`${t.name}: ${text}`)
+  }
+  busy.value = false
+}
 
 async function open() {
   busy.value = true
@@ -41,6 +70,7 @@ async function open() {
   if (data) {
     show(data)
     tenants.value = (await get('/config/tenants', undefined, { headers: headers() })).data || []
+    await Promise.all(tenants.value.map((t) => loadLink(t.id)))
   }
   busy.value = false
 }
@@ -117,6 +147,26 @@ const button = 'rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-whit
         </button>
       </div>
       <p v-if="!tenants.length" class="text-sm text-gray-500">No tenants yet.</p>
+    </div>
+
+    <div v-if="saved && tenants.length" class="space-y-3 border-t border-gray-100 pt-4">
+      <h3 class="text-sm font-semibold text-gray-800">CottKart connection</h3>
+      <p class="text-xs text-gray-500">From CottKart admin → Connector access. Saved encrypted and used at once, no restart. The key and the secret are never shown again: leave them empty to keep them.</p>
+      <template v-for="t in tenants" :key="t.id">
+        <p v-if="links[t.id] === null" class="text-sm text-gray-500">{{ t.name }}: no ONDC config yet.</p>
+        <form v-else-if="linkForm[t.id]" class="space-y-2 rounded-lg border border-gray-100 p-3" @submit.prevent="saveLink(t)">
+          <p class="text-sm font-medium text-gray-700">{{ t.name }}</p>
+          <label :for="`ck-url-${t.id}`" class="block text-xs text-gray-600">CottKart API address</label>
+          <input :id="`ck-url-${t.id}`" v-model="linkForm[t.id].base_url" type="url" required autocomplete="off" :class="input" />
+          <label :for="`ck-key-${t.id}`" class="block text-xs text-gray-600">API key</label>
+          <input :id="`ck-key-${t.id}`" v-model="linkForm[t.id].api_key" type="password" autocomplete="new-password" :class="input"
+            :placeholder="links[t.id]?.api_key_set ? `Set (ends ${links[t.id].api_key_end || '????'}). Leave empty to keep it` : 'Not set. Starts with ck_live_'" />
+          <label :for="`ck-secret-${t.id}`" class="block text-xs text-gray-600">Webhook secret</label>
+          <input :id="`ck-secret-${t.id}`" v-model="linkForm[t.id].secret" type="password" autocomplete="new-password" :class="input"
+            :placeholder="links[t.id]?.secret_set ? 'Set. Leave empty to keep it' : 'Not set'" />
+          <button :disabled="busy" :class="button">Save and test</button>
+        </form>
+      </template>
     </div>
   </div>
 </template>

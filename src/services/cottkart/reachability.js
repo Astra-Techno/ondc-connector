@@ -40,4 +40,7 @@ const checkCottkart = async () => {
   return running;
 };
 
-module.exports = { checkCottkart };
+// After the settings change: check one tenant now, and let /health check again too.
+const checkTenantNow = tenantId => { cached = null; return probe(tenantId); };
+
+module.exports = { checkCottkart, checkTenantNow };
