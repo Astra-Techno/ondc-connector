@@ -61,7 +61,8 @@ const fetchSigningKey = async (subscriberId, ukId) => {
   const hit = keyCache.get(cacheKey);
   if (hit && hit.until > Date.now()) return hit.key;
 
-  const body = { subscriber_id: subscriberId };
+  // v2.0 lookup refuses subscriber_id alone (416 "insufficient filters"); country is the filter every participant has
+  const body = { subscriber_id: subscriberId, country: 'IND' };
   const { data } = await axios.post(registryLookupUrl(), body, {
     timeout: 5000,
     headers: {

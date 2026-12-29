@@ -19,7 +19,11 @@ const { pool } = require('../src/config/database');
 const { createAuthHeader } = require('../src/utils/crypto');
 
 let server, url, lookups, registry;
-axios.post = async (_url, body, options) => { lookups.push(options.headers); return registry(body); };
+axios.post = async (_url, body, options) => {
+  lookups.push(options.headers);
+  if (body.country !== 'IND') throw Object.assign(new Error('Request failed with status code 416'), { response: { status: 416 } }); // as the real registry
+  return registry(body);
+};
 before(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
