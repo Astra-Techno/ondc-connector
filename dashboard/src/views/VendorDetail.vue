@@ -1,22 +1,43 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { get } from '@/utils/api'
+import { get, put } from '@/utils/api'
+import { useToast } from '@/stores/toast'
+import { CITY_CODES } from '@/utils/cityCodes'
 import EligibilityBadge from '@/components/EligibilityBadge.vue'
 import { ArrowLeft, AlertCircle } from 'lucide-vue-next'
 
 const route = useRoute()
 const router = useRouter()
+const toast = useToast()
 const loading = ref(true)
 const error = ref(null)
 const vendor = ref(null)
+const cityCode = ref('')
+const cityChoice = ref('')   // a code from CITY_CODES, or 'other' to type one
+const savingCity = ref(false)
+const listed = code => CITY_CODES.some(c => c.code === code)
+function pickCity() { if (cityChoice.value !== 'other') cityCode.value = cityChoice.value }
+
+async function saveCityCode() {
+  savingCity.value = true
+  const { data, error: err } = await put(`/vendors/${encodeURIComponent(route.params.id)}/city-code`, { std_city_code: cityCode.value.trim() })
+  savingCity.value = false
+  if (err) return toast.error(err)
+  vendor.value.std_city_code = data.std_city_code
+  toast.success('City code saved')
+}
 
 async function fetchVendor() {
   loading.value = true
   error.value = null
   const { data, error: err } = await get(`/vendors/${encodeURIComponent(route.params.id)}`)
   if (err) error.value = err
-  else vendor.value = data
+  else {
+    vendor.value = data
+    cityCode.value = data?.std_city_code || ''
+    cityChoice.value = !cityCode.value || listed(cityCode.value) ? cityCode.value : 'other'
+  }
   loading.value = false
 }
 
@@ -76,6 +97,34 @@ onMounted(fetchVendor)
           <div><p class="text-gray-500">State</p><p class="text-gray-700">{{ vendor.state || '—' }}</p></div>
         </div>
       </div>
+
+      <form @submit.prevent="saveCityCode" class="rounded-xl bg-white p-6 shadow-sm ring-1 ring-gray-100 space-y-3">
+        <h2 class="font-semibold text-gray-800">ONDC city code</h2>
+        <p class="text-xs text-gray-500">
+          Buyer apps search one city at a time; this vendor only shows up in searches for this city.
+          Pincode {{ vendor.pincode || '—' }}. Guessed from the pincode when empty, and guessed again if the pincode changes in CottKart.
+        </p>
+        <div class="flex flex-wrap gap-2">
+          <label for="city-choice" class="sr-only">City</label>
+          <select id="city-choice" v-model="cityChoice" @change="pickCity" required
+            class="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
+            <option value="" disabled>Choose a city</option>
+            <option v-for="c in CITY_CODES" :key="c.code" :value="c.code">{{ c.city }} ({{ c.code }})</option>
+            <option value="other">Other: type the code</option>
+          </select>
+          <template v-if="cityChoice === 'other'">
+            <label for="city-code" class="sr-only">ONDC city code</label>
+            <input id="city-code" v-model="cityCode" placeholder="std:0427" pattern="std:0\d{2,4}" required
+              title="std: followed by the city's STD code, e.g. std:0427"
+              class="w-40 rounded-lg border border-gray-200 px-3 py-2 font-mono text-sm outline-none focus:border-green-500 focus:ring-2 focus:ring-green-500/20" />
+          </template>
+          <button type="submit" :disabled="savingCity || cityCode.trim() === (vendor.std_city_code || '')"
+            class="rounded-lg bg-green-600 px-4 py-2 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50">
+            {{ savingCity ? 'Saving…' : 'Save' }}
+          </button>
+        </div>
+        <p v-if="!vendor.std_city_code" class="text-xs text-red-600">No city code: this vendor is left out of every city search.</p>
+      </form>
     </template>
   </div>
 </template>

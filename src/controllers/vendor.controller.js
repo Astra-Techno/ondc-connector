@@ -85,4 +85,20 @@ const updateVendor = async (req, res) => {
   }
 };
 
-module.exports = { getVendors, getVendor, updateVendor };
+// The city buyers find the vendor in (std:<STD code>). The connector owns it (guessed from the pincode),
+// so it can be corrected here even for a CottKart vendor. A pincode change in CottKart guesses it again.
+const setCityCode = async (req, res) => {
+  const code = req.body?.std_city_code;
+  if (typeof code !== 'string' || !/^std:0\d{2,4}$/.test(code)) return error(res, 'City code must look like std:0427', 400);
+  try {
+    const [result] = await pool.query('UPDATE vendors SET std_city_code = ? WHERE tenant_id = ? AND external_vendor_id = ?',
+      [code, req.tenant.id, req.params.vendor_id]);
+    if (!result.affectedRows) return error(res, 'Vendor not found', 404);
+    logger.info('Vendor city code set', { tenant_id: req.tenant.id, vendor: req.params.vendor_id, std_city_code: code });
+    return success(res, { std_city_code: code }, 'City code saved');
+  } catch (err) {
+    return error(res, err.message);
+  }
+};
+
+module.exports = { getVendors, getVendor, updateVendor, setCityCode };
