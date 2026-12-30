@@ -67,6 +67,17 @@ test('vendors and products: the validator errors, filters, search and totals', {
   assert.deepEqual([(await api('GET', '/vendors', { key: OTHER })).data.total, (await api('GET', '/catalog/products', { key: OTHER })).data.total], [0, 0]);
 });
 
+test('city code: set on a CottKart vendor, checked, and only for this tenant', { skip }, async () => {
+  const [{ std_city_code: was }] = await q("SELECT std_city_code FROM vendors WHERE external_vendor_id = '5'");
+  await q("UPDATE vendors SET external_updated_at = NOW(), std_city_code = 'std:044' WHERE external_vendor_id = '5'");
+  for (const bad of ['0427', 'std:427', 'std:0427; DROP', 'std:0427123', null])
+    assert.equal((await api('PUT', '/vendors/5/city-code', { body: { std_city_code: bad } })).status, 400, String(bad));
+  assert.equal((await api('PUT', '/vendors/5/city-code', { key: OTHER, body: { std_city_code: 'std:0427' } })).status, 404);
+  assert.equal((await api('PUT', '/vendors/5/city-code', { body: { std_city_code: 'std:0427' } })).status, 200);
+  assert.deepEqual(await q("SELECT std_city_code FROM vendors WHERE external_vendor_id = '5'"), [{ std_city_code: 'std:0427' }]);
+  await q("UPDATE vendors SET std_city_code = ? WHERE external_vendor_id = '5'", [was]);
+});
+
 test('what came from CottKart is not changed here (409), own test data is', { skip }, async () => {
   await q("UPDATE vendors SET external_updated_at = NOW() WHERE external_vendor_id = '5'");
   await q("UPDATE products SET external_updated_at = NOW() WHERE external_product_id = 'P5'");
