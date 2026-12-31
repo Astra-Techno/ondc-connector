@@ -109,7 +109,7 @@ onMounted(fetchVendor)
           <select id="city-choice" v-model="cityChoice" @change="pickCity" required
             class="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm outline-none focus:border-green-500">
             <option value="" disabled>Choose a city</option>
-            <option v-for="c in CITY_CODES" :key="c.code" :value="c.code">{{ c.city }} ({{ c.code }})</option>
+            <option v-for="c in CITY_CODES" :key="c.city" :value="c.code">{{ c.city }} ({{ c.code }})</option>
             <option value="other">Other: type the code</option>
           </select>
           <template v-if="cityChoice === 'other'">
