@@ -4,6 +4,7 @@
 const { pool } = require('../../config/database');
 const { toItemId } = require('./itemId');
 const { validateVendor, validateItem } = require('../ondc/catalogValidator');
+const { cityCodeForPincode } = require('../../utils/ondcCityCode');
 
 // CottKart sends unix seconds (ISO text also works). Whole seconds, like the DATETIME columns.
 const toTime = value => {
@@ -39,20 +40,15 @@ const findVendor = async (conn, tenantId, vendorId, lock = '') => {
 };
 
 // City code from the pincode, for vendors that don't have one. Without it a city search skips the vendor.
-const backfillCityCodes = (conn = pool, vendorRowId = null) => conn.query(`
-  UPDATE vendors SET std_city_code = CASE
-    WHEN pincode LIKE '6%'                              THEN 'std:044'
-    WHEN pincode LIKE '56%' OR pincode LIKE '57%'
-      OR pincode LIKE '58%'                            THEN 'std:080'
-    WHEN pincode LIKE '4%'                             THEN 'std:022'
-    WHEN pincode LIKE '11%'                            THEN 'std:011'
-    WHEN pincode LIKE '70%'                            THEN 'std:033'
-    WHEN pincode LIKE '50%'                            THEN 'std:040'
-    WHEN pincode LIKE '38%'                            THEN 'std:079'
-    ELSE NULL
-  END
-  WHERE std_city_code IS NULL AND pincode IS NOT NULL AND pincode != ''
-  ${vendorRowId ? 'AND id = ?' : ''}`, [vendorRowId]);
+// A code set by hand on the dashboard is kept; a pincode change clears it (upsertVendor) so it is looked up again.
+const backfillCityCodes = async (conn = pool, vendorRowId = null) => {
+  const [rows] = await conn.query(`SELECT id, pincode FROM vendors WHERE std_city_code IS NULL AND pincode IS NOT NULL AND pincode != ''
+    ${vendorRowId ? 'AND id = ?' : ''}`, [vendorRowId]);
+  for (const { id, pincode } of rows) {
+    const code = cityCodeForPincode(pincode);
+    if (code) await conn.query('UPDATE vendors SET std_city_code = ? WHERE id = ?', [code, id]);
+  }
+};
 
 // ─── Validation ──────────────────────────────────────────────────────────────
 
