@@ -268,7 +268,7 @@ const sendFullCatalog = async (tenant, context) => {
   const city = cityFilter(context.city);
   const [vendors] = await pool.query(
     `SELECT * FROM vendors WHERE tenant_id = ? AND status = 'active' AND validation_status = 'ok'
-     AND (? IS NULL OR std_city_code = ?) ORDER BY id`,
+     AND (? IS NULL OR std_city_code = ? OR serviceability->>'$.type' = 'pan_india') ORDER BY id`,
     [tenant.id, city, city]
   );
   const categoryMap = await loadCategories(tenant.id);

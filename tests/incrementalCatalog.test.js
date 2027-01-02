@@ -97,6 +97,22 @@ test('a /search with a finder fee above our limit: NACK 41001 with the limit, no
   assert.equal((await subs()).length, 1);
 });
 
+test('in production, ONDC test catalogs get no subscription; the production catalog does', { skip }, async () => {
+  const was = process.env.ONDC_ENV;
+  process.env.ONDC_ENV = 'prod';
+  try {
+    for (const bap_id of ['qa-gcr.ondc.org', 'dev-gcr.ondc.org', 'pre-prod.gcr.ondc.org'])
+      assert.equal((await start({ bap_id, transaction_id: bap_id })).message.ack.status, 'ACK', bap_id);
+    assert.deepEqual(await subs(), []);
+    await start({ bap_id: 'gcr.ondc.org' });
+    assert.deepEqual((await subs()).map(s => s.bap_id), ['gcr.ondc.org']);
+  } finally {
+    if (was === undefined) delete process.env.ONDC_ENV; else process.env.ONDC_ENV = was;
+  }
+  await start({ bap_id: 'qa-gcr.ondc.org', transaction_id: 'txn-qa' }); // outside production, test catalogs subscribe as before
+  assert.equal((await subs()).length, 2);
+});
+
 test('start twice is one subscription that keeps its place; without start_time it begins at the request', { skip }, async () => {
   await start();
   const [before1] = await subs();
@@ -267,4 +283,16 @@ test('a buyer app that refuses the changes for a day is switched off; one that d
   await start(); await push();
   assert.deepEqual((await subs()).map(s => [s.is_active, s.refused_since]), [[1, null]]);
   assert.deepEqual(ids(), ['P10']);
+});
+
+test('an HTTP 403 counts as a refusal, a 500 does not', { skip }, async () => {
+  await start();
+  await touch('products', "external_product_id = 'P10'", 'price = 99');
+  const httpError = status => () => { throw Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data: {} } }); };
+  h.setBuyerAnswer(httpError(500));
+  await push();
+  assert.deepEqual((await subs()).map(s => [s.is_active, s.refused_since]), [[1, null]]);
+  h.setBuyerAnswer(httpError(403));
+  await push();
+  assert.deepEqual((await subs()).map(s => [s.is_active, !!s.refused_since]), [[1, true]]);
 });

@@ -25,9 +25,13 @@ const readRequest = inc => {
   return { mode, start: toSeconds(start_time), end: toSeconds(end_time) };
 };
 
+// ONDC's test catalogs also search production sellers daily, but refuse what we push them
+const TEST_CATALOGS = /^(dev-|qa-|pre-?prod\.)gcr\.ondc\.org$/i;
+
 // mode=start and mode=stop. The same request twice changes nothing: a running subscription keeps its place.
 const saveSubscription = async (tenant, context, inc) => {
   const { mode, start } = readRequest(inc);
+  if (mode === 'start' && /^prod/i.test(process.env.ONDC_ENV || '') && TEST_CATALOGS.test(context.bap_id || '')) return;
   if (mode === 'start') {
     const from = start ?? toSeconds(context.timestamp) ?? Math.floor(Date.now() / 1000);
     await pool.query(
@@ -117,7 +121,8 @@ const sendChanges = async (config, context, providers, retries) => {
       config, retries, { 'X-ONDC-Search-Response': 'inc' });
     if (answer.acked) return 'ok';
     providers = withoutUnknown(providers, answer);
-    if (!providers) return answer.message?.ack?.status === 'NACK' ? 'refused' : 'failed';
+    // 401/403/404: the buyer app turns us away (e.g. a gateway of another environment), not a passing outage
+    if (!providers) return answer.message?.ack?.status === 'NACK' || [401, 403, 404].includes(answer.httpStatus) ? 'refused' : 'failed';
     logger.warn(`Incremental on_search: ${context.bap_id} does not know some records, going on without them`, { txn: context.transaction_id });
   }
   return 'ok';
