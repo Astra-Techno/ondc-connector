@@ -117,19 +117,22 @@ test('one on_search per vendor, every item in it, each logged as a transaction',
     if (id === '23') await Promise.all(Array.from({ length: 130 }, (_, i) => d.addProduct(vendor, { external_product_id: `P${300 + i}` })));
     else await d.addProduct(vendor, { external_product_id: `P${id}` });
   }
-  const elsewhere = await d.addVendor({ external_vendor_id: '24', std_city_code: 'std:080' });
+  // A local shop in another city stays out; one that delivers all over India answers every city
+  const elsewhere = await d.addVendor({ external_vendor_id: '24', std_city_code: 'std:080', serviceability: { type: 'radius', radius_km: 10 } });
   await d.addProduct(elsewhere, { external_product_id: 'P24' });
+  const panIndia = await d.addVendor({ external_vendor_id: '25', std_city_code: 'std:080' });
+  await d.addProduct(panIndia, { external_product_id: 'P25' });
 
   await search();
-  assert.deepEqual(h.sent.map(m => m.message.catalog['bpp/providers'].length), [1, 1, 1]);
-  assert.deepEqual(providers().map(p => [p.id, p.items.length]), [['21', 1], ['22', 1], ['23', 130]]);
+  assert.deepEqual(h.sent.map(m => m.message.catalog['bpp/providers'].length), [1, 1, 1, 1]);
+  assert.deepEqual(providers().map(p => [p.id, p.items.length]), [['21', 1], ['22', 1], ['23', 130], ['25', 1]]);
   assert.deepEqual([...new Set(h.sent.map(m => m.context.message_id))], ['msg-1']);
   const [rows] = await h.pool.query("SELECT status FROM ondc_transactions WHERE action = 'on_search' AND direction = 'outbound'");
-  assert.deepEqual(rows.map(r => r.status), ['success', 'success', 'success']);
+  assert.deepEqual(rows.map(r => r.status), ['success', 'success', 'success', 'success']);
 
   h.reset();
   await search({ city: '*' });
-  assert.equal(h.sent.length, 4);
+  assert.equal(h.sent.length, 5);
 });
 
 test('excluded, unchecked, deleted or inactive rows never ship, nor what fails the check now', { skip }, async () => {
